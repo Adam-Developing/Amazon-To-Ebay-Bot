@@ -17,7 +17,6 @@ for _entry in (str(TESTS_DIR), str(REPO_ROOT)):
         sys.path.insert(0, _entry)
 
 import CentralFunctions
-import delivery
 import ebay
 import gemini_helper
 import tokens
@@ -155,7 +154,6 @@ def isolate_workspace_and_module_state(
         "EBAY_CLIENT_SECRET=test-cert-id\n"
         "EBAY_DEV_ID=test-dev-id\n"
         "EBAY_RUNAME=test-runame\n"
-        "EBAY_REDIRECT_URI_HOST=http://localhost:5000/callback\n"
         "SELLER_PAY_FEE=false\n"
         "CUSTOM_SPECIFICS=false\n",
         encoding="utf-8",
@@ -164,7 +162,6 @@ def isolate_workspace_and_module_state(
     monkeypatch.setenv("EBAY_CLIENT_SECRET", "test-cert-id")
     monkeypatch.setenv("EBAY_DEV_ID", "test-dev-id")
     monkeypatch.setenv("EBAY_RUNAME", "test-runame")
-    monkeypatch.setenv("EBAY_REDIRECT_URI_HOST", "http://localhost:5000/callback")
     monkeypatch.setenv("SELLER_PAY_FEE", "false")
     monkeypatch.setenv("CUSTOM_SPECIFICS", "false")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -176,22 +173,17 @@ def isolate_workspace_and_module_state(
     monkeypatch.setattr(tokens, "_oauth_code_file_path", lambda: str(oauth_file))
     monkeypatch.setattr(tokens, "CLIENT_ID", "test-app-id")
     monkeypatch.setattr(tokens, "CLIENT_SECRET", "test-cert-id")
-    monkeypatch.setattr(tokens, "DEV_ID", "test-dev-id")
     monkeypatch.setattr(tokens, "RUNAME", "test-runame")
-    monkeypatch.setattr(tokens, "REDIRECT_URI_HOST", "http://localhost:5000/callback")
     tokens._OAUTH_CODE_VALUE = None
-    tokens._OAUTH_CODE_EVENT.clear()
 
     # Isolate gemini_helper defaults so real GEMINI_API_KEY from .env never leaks in.
     monkeypatch.setattr(gemini_helper, "GEMINI_API_KEY", "")
     monkeypatch.setattr(gemini_helper, "GEMINI_MODEL", "gemini-1.5-flash")
 
-    # Clear CentralFunctions & delivery caches.
+    # Clear CentralFunctions caches.
     CentralFunctions._CATEGORY_TREE_CACHE.clear()
     CentralFunctions._TAXONOMY_CACHE.clear()
     monkeypatch.setattr(CentralFunctions, "FIXED_FEE", 0.72)
-    delivery._EBAY_RULES_CACHE.clear()
-    monkeypatch.setattr(delivery, "_EBAY_RULES_CACHE_UNTIL", 0.0)
 
     # Reset ebay.py module config.
     monkeypatch.setattr(ebay, "OPEN_LISTING_PAGE", "edit")
@@ -241,9 +233,7 @@ def isolate_workspace_and_module_state(
     # Post-test cleanup of caches & threading events.
     CentralFunctions._CATEGORY_TREE_CACHE.clear()
     CentralFunctions._TAXONOMY_CACHE.clear()
-    delivery._EBAY_RULES_CACHE.clear()
     tokens._OAUTH_CODE_VALUE = None
-    tokens._OAUTH_CODE_EVENT.clear()
     web_app.cancellation_event.clear()
     web_app.bulk_cancel_event.clear()
     web_app.bulk_pause_event.set()

@@ -10,7 +10,6 @@ import stat
 import getpass
 import logging
 from typing import Optional
-from urllib.parse import urlparse, parse_qs
 
 import requests
 from dotenv import load_dotenv
@@ -22,9 +21,7 @@ load_dotenv(dotenv_path=_ENV_PATH)
 # --- FIX: usage of .strip() ensures no accidental spaces from the .env file ---
 CLIENT_ID = os.getenv("EBAY_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("EBAY_CLIENT_SECRET", "").strip()
-DEV_ID = os.getenv("EBAY_DEV_ID", "").strip()
 RUNAME = os.getenv("EBAY_RUNAME", "").strip()
-REDIRECT_URI_HOST = os.getenv("EBAY_REDIRECT_URI_HOST", "").strip()
 
 user_SCOPES = "https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.marketing https://api.ebay.com/oauth/api_scope/sell.account https://api.ebay.com/oauth/api_scope/sell.fulfillment"
 application_SCOPES = "https://api.ebay.com/oauth/api_scope"
@@ -32,37 +29,31 @@ TOKENS_FILE = "ebay_tokens.json"
 API_ENDPOINT = "https://api.ebay.com/identity/v1/oauth2/token"
 
 _OAUTH_CODE_LOCK = threading.Lock()
-_OAUTH_CODE_EVENT = threading.Event()
 _OAUTH_CODE_VALUE: Optional[str] = None
 OAUTH_CODE_TIMEOUT_SECONDS = 600
 _LOGGER = logging.getLogger(__name__)
-_OAUTH_FILE_LABEL = "amazon-to-ebay-oauth"
-_OAUTH_FILE_FALLBACK_SALT = f"{getpass.getuser()}-{_OAUTH_FILE_LABEL}"
 
 
 def _oauth_code_file_path() -> str:
-    salt = _OAUTH_FILE_FALLBACK_SALT
+    salt = f"{getpass.getuser()}-amazon-to-ebay-oauth"
     token = hashlib.sha256(salt.encode()).hexdigest()
     return os.path.join(tempfile.gettempdir(), f"amazon_to_ebay_oauth_{token}.txt")
 
 
 def _reload_env() -> None:
-    global CLIENT_ID, CLIENT_SECRET, DEV_ID, RUNAME, REDIRECT_URI_HOST
+    global CLIENT_ID, CLIENT_SECRET, RUNAME
     load_dotenv(dotenv_path=_ENV_PATH, override=True)
     CLIENT_ID = os.getenv("EBAY_CLIENT_ID", "").strip()
     CLIENT_SECRET = os.getenv("EBAY_CLIENT_SECRET", "").strip()
-    DEV_ID = os.getenv("EBAY_DEV_ID", "").strip()
     RUNAME = os.getenv("EBAY_RUNAME", "").strip()
-    REDIRECT_URI_HOST = os.getenv("EBAY_REDIRECT_URI_HOST", "").strip()
 
 
 def _poll_oauth_code() -> Optional[str]:
-    """Return any cached OAuth code and clear stale events. Caller must hold _OAUTH_CODE_LOCK."""
+    """Return any cached OAuth code. Caller must hold _OAUTH_CODE_LOCK."""
     global _OAUTH_CODE_VALUE
     if _OAUTH_CODE_VALUE:
         code = _OAUTH_CODE_VALUE
         _OAUTH_CODE_VALUE = None
-        _OAUTH_CODE_EVENT.clear()
         return code
     code_file = _oauth_code_file_path()
     if os.path.exists(code_file):
@@ -83,10 +74,7 @@ def _poll_oauth_code() -> Optional[str]:
         except OSError:
             _LOGGER.warning("Failed to remove OAuth code file.")
         if code:
-            _OAUTH_CODE_EVENT.clear()
             return code
-    if _OAUTH_CODE_EVENT.is_set():
-        _OAUTH_CODE_EVENT.clear()
     return None
 
 
@@ -95,7 +83,6 @@ def set_oauth_callback_code(code: str) -> None:
     global _OAUTH_CODE_VALUE
     with _OAUTH_CODE_LOCK:
         _OAUTH_CODE_VALUE = code
-        _OAUTH_CODE_EVENT.set()
         try:
             code_file = _oauth_code_file_path()
             for _ in range(2):
@@ -273,8 +260,6 @@ def get_ebay_user_token(existing_tokens, io: IOBridge):
     if 'refresh_token' in user_token_data:
         refreshed = refresh_user_token(user_token_data['refresh_token'], io)
         if refreshed:
-            if 'refresh_token' not in refreshed and 'refresh_token' in user_token_data:
-                refreshed['refresh_token'] = user_token_data['refresh_token']
             io.log("User token refreshed.")
             return refreshed
         io.log("Refresh failed; falling back to login…")

@@ -459,8 +459,6 @@ class TestBulkPipelinePauseCancelAndResetWorkspace:
         (tmp_path / "product.json").write_text("{}", encoding="utf-8")
         (tmp_path / "bulk_products").mkdir(exist_ok=True)
         (tmp_path / "bulk_products" / "product_1.json").write_text("{}", encoding="utf-8")
-        (tmp_path / "listing_images").mkdir(exist_ok=True)
-        (tmp_path / "listing_images" / "img1.jpg").write_bytes(b"img")
         (tmp_path / "logs").mkdir(exist_ok=True)
         (tmp_path / "logs" / "listings.jsonl").write_text('{"keep":true}\n', encoding="utf-8")
 
@@ -473,6 +471,5 @@ class TestBulkPipelinePauseCancelAndResetWorkspace:
         assert state["status"]["label"] == "Idle"
         assert not (tmp_path / "product.json").exists()
         assert list((tmp_path / "bulk_products").iterdir()) == []
-        assert list((tmp_path / "listing_images").iterdir()) == []
         # Persistent listing log file must NOT be deleted by workspace reset
         assert (tmp_path / "logs" / "listings.jsonl").exists()

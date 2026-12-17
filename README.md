@@ -39,7 +39,6 @@ EBAY_CLIENT_ID=YourAppID
 EBAY_CLIENT_SECRET=YourCertID
 EBAY_DEV_ID=YourDevID
 EBAY_RUNAME=YourRuName
-EBAY_REDIRECT_URI_HOST=http://localhost:5000/callback
 SELLER_PAY_FEE=True
 EBAY_FIXED_FEE=0.72
 ```
@@ -83,7 +82,7 @@ All outbound sockets, HTTP requests, browser launches, and workspace file writes
 |---|---|
 | Token errors | Re-authorize via the button in the UI |
 | Price/title shows N/A | Enter manually when prompted; check the Amazon URL is valid |
-| Auth redirect fails | Ensure `EBAY_REDIRECT_URI_HOST` matches your RuName redirect URL |
+| Auth redirect fails | Ensure `EBAY_RUNAME` matches your eBay Developer RuName (`http://localhost:5000/callback`) |
 | Missing modules | Re-run `pip install -r requirements.txt` |
 
 ## Disclaimer

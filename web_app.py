@@ -26,7 +26,6 @@ from ui_bridge import IOBridge
 app = Flask(__name__)
 
 MAX_LOG_ENTRIES = 1000
-PROMPT_TIMEOUT_SECONDS = 600
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 UPDATE_WAIT_SECONDS = 25
 
@@ -816,7 +815,7 @@ def api_cancel_all():
         bulk_pause_event.set()
     
     with PROMPT_LOCK:
-        for rid, entry in list(PROMPT_EVENTS.items()):
+        for entry in list(PROMPT_EVENTS.values()):
             entry["event"].set()
         ACTIVE_PROMPT = None
         
@@ -838,7 +837,7 @@ def api_reset_workspace():
         bulk_pause_event.set()
         
     with PROMPT_LOCK:
-        for rid, entry in list(PROMPT_EVENTS.items()):
+        for entry in list(PROMPT_EVENTS.values()):
             entry["event"].set()
         ACTIVE_PROMPT = None
         
@@ -879,15 +878,6 @@ def api_reset_workspace():
     if os.path.exists("bulk_products"):
         for filename in os.listdir("bulk_products"):
             filepath = os.path.join("bulk_products", filename)
-            if os.path.isfile(filepath):
-                try:
-                    os.remove(filepath)
-                except Exception:
-                    pass
-                    
-    if os.path.exists("listing_images"):
-        for filename in os.listdir("listing_images"):
-            filepath = os.path.join("listing_images", filename)
             if os.path.isfile(filepath):
                 try:
                     os.remove(filepath)

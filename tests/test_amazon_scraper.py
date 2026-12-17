@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -271,7 +270,7 @@ class TestAmazonImageNormalizationAndDescriptionHelpers:
 
 class TestScrapeAmazonEndToEnd:
     def test_scrape_amazon_full_page_with_percentage_voucher_and_carry_through_fields(
-        self, make_http_response, tmp_path: Path
+        self, make_http_response
     ):
         html = """
         <html>
@@ -280,7 +279,6 @@ class TestScrapeAmazonEndToEnd:
             <div id="corePrice_feature_div">
               <span class="a-price"><span class="a-offscreen">£29.99</span></span>
             </div>
-            <span class="dealBadge">Limited time deal</span>
             <span class="couponLabelText">Apply 10% voucher | Shop items | Terms</span>
             <div id="feature-bullets">
               <ul>
@@ -334,7 +332,6 @@ class TestScrapeAmazonEndToEnd:
         assert result["URL"] == "https://www.amazon.co.uk/dp/B0000AN3QI"
         assert result["Title"] == "Bialetti Moka Express 6 Cup"
         assert result["Price"] == 29.99
-        assert result["tempDeal"] is True
         assert result["discount_type"] == "percentage"
         assert result["discount_value"] == pytest.approx(0.10)
         assert result["featuredBullets"] == ["Classic Italian stovetop", "Aluminium body"]
@@ -348,7 +345,6 @@ class TestScrapeAmazonEndToEnd:
         assert result["customSpecifics"] == {"Size": "6 Cup"}
         assert result["sellerNote"] == "Shelf B2"
         assert result["quantity"] == 4
-        assert (tmp_path / "website.html").exists()
         assert any("Found 1 Amazon product photo(s)" in m for m in io.logs)
 
     def test_scrape_amazon_handles_whole_fraction_price_fixed_voucher_and_missing_photos(
@@ -373,7 +369,6 @@ class TestScrapeAmazonEndToEnd:
 
         assert result["Title"] == "N/A"
         assert result["Price"] == 14.50
-        assert result["tempDeal"] is False
         assert result["discount_type"] == "fixed"
         assert result["discount_value"] == pytest.approx(2.50)
         assert result["imageUrls"] == []

@@ -1,11 +1,12 @@
 import os
+import re
 import threading
 
 import requests
 import xml.etree.ElementTree as ET
 
 from dotenv import load_dotenv
-from ui_bridge import IOBridge  # added
+from ui_bridge import IOBridge
 from gemini_helper import suggest_item_specifics_with_gemini
 
 load_dotenv()
@@ -53,7 +54,6 @@ EBAY_ASPECT_KEY_MAP = {
 }
 
 def _norm(s: str) -> str:
-    import re
     s = (s or "").strip().lower()
     s = re.sub(r'[\u2010-\u2015]', '-', s)  # normalise dashes
     s = re.sub(r'[^a-z0-9\s/+.-]', '', s)
@@ -122,11 +122,8 @@ def categoryTreeID(access_token):
         categoryJson = response.json()
         categoryTreeId = categoryJson["categoryTreeId"]
 
-    except requests.exceptions.HTTPError as http_err:
-        # Avoid printing; default to GB tree id 3
-        categoryTreeId = 3
-
     except Exception:
+        # Avoid printing; default to GB tree id 3
         categoryTreeId = 3
 
     with _METADATA_CACHE_LOCK:
@@ -160,9 +157,6 @@ def categoryID(access_token, categoryTreeId, title_variable):
             except (TypeError, KeyError, IndexError):
                 CategoryID = 14254
 
-
-    except requests.exceptions.HTTPError:
-        CategoryID = 14254
 
     except Exception:
         CategoryID = 14254
@@ -340,16 +334,6 @@ def get_item_specifics(token, category_tree_id, category_id, product_data, io: I
                         val = io.prompt_text(f"Please enter a value for '{name}':", default="", options=suggestions).strip()
                         if val:
                             item_specifics[name] = val
-            else:
-                # Optional aspect not provided: do NOT prompt user. Use AI suggestion if available; otherwise leave unset.
-                ai_val = ai_suggestions.get(name)
-                if ai_val:
-                    # For SELECTION_ONLY, only set if AI suggestion matches allowed options
-                    if mode == 'SELECTION_ONLY' and options:
-                        if any(str(ai_val).lower() == (str(opt) or "").lower() for opt in options):
-                            item_specifics[name] = ai_val
-                    else:
-                        item_specifics[name] = ai_val
 
         io.log("--- Finished Populating Item Specifics ---")
         return item_specifics

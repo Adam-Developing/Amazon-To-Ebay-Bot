@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from typing import Dict, Any
 from dotenv import load_dotenv
+from amazon import _extract_amazon_image_width_hint, _is_placeholder_description_img
 from ui_bridge import IOBridge
 from CentralFunctions import (
     categoryTreeID,
@@ -450,7 +451,6 @@ def _handle_duplicate_listing(
     success_qty = None
     success_note = None
     updated_quantity = None
-    updated_note = None
 
     if do_qty:
         ok, old_qty, new_qty = increase_listing_quantity(
@@ -595,22 +595,6 @@ def sanitize_description_html(html_str: str) -> str:
         return html_str
 
 
-def _extract_image_width_hint(url: str) -> int | None:
-    """Extract intended display width from Amazon image URL modifiers when available."""
-    if not url:
-        return None
-    m = re.search(r"_S[XLY](\d+)_", url, re.IGNORECASE)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"_SR(\d+),(\d+)_", url, re.IGNORECASE)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"__CR\d+,\d+,(\d+),(\d+)_", url, re.IGNORECASE)
-    if m:
-        return int(m.group(1))
-    return None
-
-
 def format_product_description_html(html_str: str) -> str:
     """Ensure product description images have responsive block/column inline styles.
 
@@ -625,15 +609,10 @@ def format_product_description_html(html_str: str) -> str:
         from bs4 import BeautifulSoup, NavigableString, Tag
 
         soup = BeautifulSoup(html_str, "html.parser")
-        placeholder_tokens = ("grey-pixel.gif", "spacer.gif", "transparent-pixel", "1x1")
-
-        def _is_placeholder(u: str) -> bool:
-            low = (u or "").strip().lower()
-            return (not low) or low.startswith("data:") or any(t in low for t in placeholder_tokens)
 
         for img in list(soup.find_all("img")):
             src = (img.get("src") or "").strip()
-            if _is_placeholder(src):
+            if _is_placeholder_description_img(src):
                 fallback = (
                     img.get("data-src")
                     or img.get("data-lazy-src")
@@ -644,7 +623,7 @@ def format_product_description_html(html_str: str) -> str:
                 ).strip()
                 if fallback.startswith("//"):
                     fallback = "https:" + fallback
-                if fallback and not _is_placeholder(fallback) and re.match(r"^https?://", fallback, re.IGNORECASE):
+                if fallback and not _is_placeholder_description_img(fallback) and re.match(r"^https?://", fallback, re.IGNORECASE):
                     src = fallback
                     img["src"] = src
                 else:
@@ -663,7 +642,7 @@ def format_product_description_html(html_str: str) -> str:
             if in_flex_col:
                 img["style"] = "display: block; max-width: 100%; height: auto; margin: 0 auto;"
             else:
-                w_hint = _extract_image_width_hint(src)
+                w_hint = _extract_amazon_image_width_hint(src)
                 if w_hint is None or w_hint >= 900:
                     img["style"] = "display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto;"
                 else:
@@ -710,7 +689,7 @@ def format_product_description_html(html_str: str) -> str:
         )
         if not has_max_width_wrapper:
             hints = [
-                w for w in (_extract_image_width_hint(im.get("src") or "") for im in soup.find_all("img"))
+                w for w in (_extract_amazon_image_width_hint(im.get("src") or "") for im in soup.find_all("img"))
                 if w is not None
             ]
             if (
@@ -761,7 +740,6 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
         cropped_title = full_title
     title_for_ebay = esc_xml(cropped_title)
     title_for_description = esc_xml(full_title)
-    tempDeal_variable = bool(data.get('tempDeal', False))
 
     if full_title == 'N/A':
         amazonUrl = data.get("URL", "Unknown")
@@ -876,7 +854,6 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
         io.log(f"Listing stopped: {message}")
         return {"ok": False, "error": "missing_images", "message": message}
 
-    # --- HTML Description ---
     # --- HTML Description ---
     # Use the full title in the HTML description so it is not cropped there.
     html_description = f"<h1>{title_for_description}</h1> <br>"
@@ -1318,31 +1295,6 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
                             io.log("User cancelled while resolving policy conflict.")
                             return {"ok": False, "ack": ack, "errors": errors}
 
-                    # Duplicate listings policy
-                    if re.search(r"Duplicate listings policy", actionable + ' ' + short + ' ' + long, re.IGNORECASE):
-                        existing_item_id = _parse_duplicate_listing_item_id(errors)
-                        dup_result = _handle_duplicate_listing(
-                            io=io,
-                            existing_item_id=existing_item_id,
-                            attempted_qty=ebayQuantity,
-                            attempted_note=seller_note,
-                            user_token=user_token,
-                            app_id=app_id,
-                            dev_id=dev_id,
-                            cert_id=cert_id,
-                        )
-                        # If user handled it (or skipped) we consider this item processed.
-                        # If user cancelled, treat as failure.
-                        if dup_result.get("ok"):
-                            return {
-                                "ok": True,
-                                "ack": "DuplicateHandled",
-                                "duplicate": True,
-                                "existing_item_id": dup_result.get("existing_item_id"),
-                                **dup_result,
-                            }
-                        return {"ok": False, "ack": ack, "errors": errors, **dup_result}
-
                     # Field length or value errors (use 'long' original matching as before)
                     m = re.search(r"(?P<field>[\w ]+)'s value of \"(?P<value>.+?)\" is too (?P<issue>long|short)", long,
                                   re.IGNORECASE)
@@ -1422,7 +1374,7 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
                                 replaced = True
                                 break
                         if not replaced:
-                            itemSpecifics[f'Corrected'] = new_val
+                            itemSpecifics['Corrected'] = new_val
                         handled_any = True
                         break
 
@@ -1447,7 +1399,6 @@ def list_on_ebay(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
       - timestamp
       - source_amazon_url
       - title
-      - ebay_link (if available)
       - status
       - ebay_response
       - seller_note
@@ -1506,12 +1457,7 @@ def list_on_ebay(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
             title = (data.get("Title") or data.get("title") or None) if isinstance(data, dict) else None
             seller_note = (data.get("sellerNote") or "") if isinstance(data, dict) else ""
 
-            ebay_link = None
-            is_cancelled = False
-            if safe_result.get("exception") and "Operation cancelled" in str(safe_result.get("exception")):
-                is_cancelled = True
-            elif safe_result.get("error") == "exception" and "Operation cancelled" in str(safe_result.get("exception")):
-                is_cancelled = True
+            is_cancelled = "Operation cancelled" in str(safe_result.get("exception") or "")
 
             if is_cancelled:
                 status = "Cancelled by user"
@@ -1523,7 +1469,6 @@ def list_on_ebay(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "source_amazon_url": amazon_url,
                 "title": title,
-                "ebay_link": ebay_link,
                 "status": status,
                 "ebay_response": response_text,
                 "seller_note": seller_note,

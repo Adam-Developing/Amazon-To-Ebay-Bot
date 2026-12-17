@@ -103,9 +103,6 @@
 
 /* Base input styles (apply to all controls using .input) */
 .input {
-    /* Tailwind utility keep (if used) + explicit fallbacks */
-    @apply w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-800 shadow-sm outline-none transition focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100;
-
     box-sizing: border-box;
     border-radius: 8px; /* subtle rounding */
     padding: 8px 12px;
@@ -125,7 +122,7 @@ input.input, select.input {
 }
 
 /* Textareas should be free to expand and keep monospaced font where requested */
-textarea.input, .input[type="textarea"] {
+textarea.input {
     height: auto;
     padding: 12px;
     font-family: inherit;
@@ -142,7 +139,6 @@ textarea.input, .input[type="textarea"] {
 
 /* Make buttons pill-shaped but smaller and consistent size */
 .btn {
-    @apply inline-flex items-center justify-center rounded-full px-5 py-2 text-sm font-semibold transition shadow-sm border-2 border-transparent;
     box-sizing: border-box;
     border-radius: 9999px; /* pill */
     height: 34px; /* uniform button height (slightly smaller) */
@@ -182,23 +178,8 @@ textarea.input, .input[type="textarea"] {
 }
 #logoutBtn:hover { background-color: #f8fafc; }
 
-/* Small / icon-only buttons (keeps them compact) */
-.btn.btn-sm, .btn-sm {
-    height: 30px;
-    min-width: 40px;
-    padding: 0 8px;
-    font-size: 13px;
-}
-
-/* Full width variant in case it's used directly */
-.btn.btn-block {
-    display: flex;
-    width: 100%;
-}
-
 /* Primary (e.g. Process Bulk, Scrape) */
 .btn-primary {
-    @apply bg-indigo-600 text-white hover:bg-indigo-700 focus:ring-2 focus:ring-offset-2 focus:ring-indigo-300;
     background-color: #4f46e5; /* indigo-600 */
     color: #ffffff;
 }
@@ -206,7 +187,6 @@ textarea.input, .input[type="textarea"] {
 
 /* Secondary (e.g. small white buttons, Logout) */
 .btn-secondary {
-    @apply bg-white text-slate-800 border-slate-200 hover:border-slate-300 hover:bg-slate-50 focus:ring-2 focus:ring-offset-2 focus:ring-slate-200;
     background-color: #ffffff;
     color: #0f172a;
     border-color: #e6edf3;
@@ -215,7 +195,6 @@ textarea.input, .input[type="textarea"] {
 
 /* Accent (alternative primary) */
 .btn-accent {
-    @apply bg-blue-500 text-white hover:bg-blue-600 focus:ring-2 focus:ring-offset-2 focus:ring-blue-200;
     background-color: #3b82f6; /* blue-500 */
     color: #ffffff;
 }
@@ -223,7 +202,6 @@ textarea.input, .input[type="textarea"] {
 
 /* Success (e.g. success actions) */
 .btn-success {
-    @apply bg-emerald-500 text-white hover:bg-emerald-600 focus:ring-2 focus:ring-offset-2 focus:ring-emerald-200;
     background-color: #10b981; /* emerald-500 */
     color: #ffffff;
 }
@@ -231,14 +209,12 @@ textarea.input, .input[type="textarea"] {
 
 /* Danger (e.g. delete, remove) */
 .btn-danger {
-    @apply bg-rose-500 text-white hover:bg-rose-600 focus:ring-2 focus:ring-offset-2 focus:ring-rose-200;
     background-color: #ef4444; /* red */
     color: #ffffff;
 }
 .btn-danger:hover { background-color: #dc2626; }
 
 .btn:disabled {
-    @apply opacity-60 cursor-not-allowed;
     opacity: 0.6;
     cursor: not-allowed;
     filter: grayscale(10%);

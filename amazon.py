@@ -909,13 +909,6 @@ def scrape_amazon(url: str, note: str = "", quantity: Optional[int] = None, cust
     page = BeautifulSoup(page_content, "html.parser")
     io.log("Page data parsed")
 
-    # Optionally write page for debugging
-    try:
-        with open("website.html", "w", encoding="utf-8") as f:
-            f.write(page_content)
-    except Exception:
-        pass
-
     prod_info_dict: Dict[str, Any] = {}
     prod_info_dict['URL'] = url
     prod_info_dict['prodDetails'] = get_info(page, _ID_ORDER)
@@ -923,22 +916,15 @@ def scrape_amazon(url: str, note: str = "", quantity: Optional[int] = None, cust
     # Include Product facts under a unified 'Product details' heading if available
     product_facts = get_product_facts(page)
     product_facts_list = get_product_facts_list(page)
-    try:
-        if product_facts or product_facts_list:
-            merged_details = dict(prod_info_dict.get('prodDetails', {}))
-            merged_details.update(product_facts)
-            if product_facts_list:
-                # Store as a single string inside Product details to satisfy typing of detail dict
-                merged_details['FactsList'] = '; '.join(product_facts_list)
-            prod_info_dict['Product details'] = merged_details
-        elif prod_info_dict.get('prodDetails'):
-            prod_info_dict['Product details'] = dict(prod_info_dict['prodDetails'])
-    except Exception:
-        if product_facts or product_facts_list:
-            fallback = dict(product_facts)
-            if product_facts_list:
-                fallback['FactsList'] = '; '.join(product_facts_list)
-            prod_info_dict['Product details'] = fallback
+    if product_facts or product_facts_list:
+        merged_details = dict(prod_info_dict.get('prodDetails', {}))
+        merged_details.update(product_facts)
+        if product_facts_list:
+            # Store as a single string inside Product details to satisfy typing of detail dict
+            merged_details['FactsList'] = '; '.join(product_facts_list)
+        prod_info_dict['Product details'] = merged_details
+    elif prod_info_dict.get('prodDetails'):
+        prod_info_dict['Product details'] = dict(prod_info_dict['prodDetails'])
 
     try:
         featuredBullets_list = page.find(id='feature-bullets')
@@ -987,12 +973,6 @@ def scrape_amazon(url: str, note: str = "", quantity: Optional[int] = None, cust
             prod_info_dict['Price'] = -1.0
     except Exception:
         prod_info_dict['Price'] = -1.0
-
-    try:
-        deal_badge_element = page.find(class_="dealBadge")
-        prod_info_dict['tempDeal'] = bool(deal_badge_element)
-    except Exception:
-        prod_info_dict['tempDeal'] = False
 
     try:
         coupon_element = page.find(class_="couponLabelText")

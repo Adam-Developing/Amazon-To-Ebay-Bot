@@ -543,7 +543,6 @@ elements.jsonFile.addEventListener("change", async (event) => {
 });
 
 elements.authBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const { response, data } = await postJson("/api/auth");
     if (!response.ok) {
         alert(data.error || "Failed to start auth.");
@@ -551,7 +550,6 @@ elements.authBtn.addEventListener("click", async () => {
 });
 
 elements.logoutBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const { response, data } = await postJson("/api/logout");
     if (!response.ok) {
         alert(data.error || "Failed to logout.");
@@ -559,7 +557,6 @@ elements.logoutBtn.addEventListener("click", async () => {
 });
 
 elements.scrapeBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const payload = {
         url: elements.amazonUrl.value,
         quantity: elements.quantity.value,
@@ -573,7 +570,6 @@ elements.scrapeBtn.addEventListener("click", async () => {
 });
 
 elements.listBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const { response, data } = await postJson("/api/list");
     if (!response.ok) {
         alert(data.error || "Failed to list item.");
@@ -581,7 +577,6 @@ elements.listBtn.addEventListener("click", async () => {
 });
 
 elements.bulkProcessBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const { response, data } = await postJson("/api/bulk/process", { text: elements.bulkText.value });
     if (!response.ok) {
         alert(data.error || "Failed to start bulk processing.");
@@ -589,7 +584,6 @@ elements.bulkProcessBtn.addEventListener("click", async () => {
 });
 
 elements.bulkPauseBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const { response, data } = await postJson("/api/bulk/pause");
     if (!response.ok) {
         alert(data.error || "Failed to toggle bulk pause.");
@@ -600,7 +594,6 @@ elements.bulkPauseBtn.addEventListener("click", async () => {
 
 // Cancel All Operations click handler
 elements.cancelAllBtn.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const result = await cancelPublishingAndCleanup();
     if (!result.ok) {
         alert(result.data.error || "Failed to cancel operations.");
@@ -635,7 +628,6 @@ elements.resetWorkspaceBtn.addEventListener("click", async () => {
 
 // When user clicks Cancel on the prompt, cancel publishing and cleanup
 elements.promptCancel.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const result = await cancelPublishingAndCleanup();
     if (!result.ok) {
         alert(result.data.error || "Failed to cancel operations.");
@@ -643,7 +635,6 @@ elements.promptCancel.addEventListener("click", async () => {
 });
 
 elements.promptOk.addEventListener("click", async () => {
-    try { showSpinner(); } catch (e) {}
     const value = lastPromptType === "choice" ? elements.promptSelect.value : elements.promptInput.value;
     await submitPrompt(value);
 });
@@ -714,10 +705,6 @@ function renderBulkItems(items) {
         const body = document.createElement("div");
         body.className = "bulk-item-body";
 
-        const url = document.createElement("div");
-        url.className = "bulk-item-url";
-        url.textContent = item.url || "Missing URL";
-
         // Show parsed product title when available
         if (item.title) {
             const titleLine = document.createElement("div");
@@ -746,6 +733,9 @@ function renderBulkItems(items) {
             link.textContent = item.url;
             body.appendChild(link);
         } else {
+            const url = document.createElement("div");
+            url.className = "bulk-item-url";
+            url.textContent = "Missing URL";
             body.appendChild(url);
         }
         body.appendChild(meta);

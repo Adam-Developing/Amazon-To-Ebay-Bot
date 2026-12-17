@@ -1,4 +1,6 @@
+import json
 import os
+import re
 from typing import Dict, Any, List
 from dotenv import load_dotenv
 
@@ -10,6 +12,11 @@ try:
     from google import genai
 except Exception:
     genai = None
+
+try:
+    from google.genai.types import GenerateContentConfig
+except Exception:
+    GenerateContentConfig = None
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip()
@@ -60,14 +67,6 @@ def _build_prompt(product_data: Dict[str, Any], allowed_aspects: List[Dict[str, 
             # For FREE_TEXT (and any other non-selection mode), do not send choices
             lines.append(f"- {name} (mode={mode})")
     return "\n".join(lines)
-
-
-import json
-import re
-try:
-    from google.genai.types import GenerateContentConfig  # optional; some versions may differ
-except Exception:
-    GenerateContentConfig = None
 
 
 def suggest_item_specifics_with_gemini(product_data: Dict[str, Any], taxonomy_aspects: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -123,7 +122,7 @@ def suggest_item_specifics_with_gemini(product_data: Dict[str, Any], taxonomy_as
         # 5. Parse JSON
         try:
             parsed = json.loads(clean_text)
-        except json.JSONDecodeError as e:
+        except json.JSONDecodeError:
             print(f"JSON Parse Error. Raw text received: {clean_text[:100]}...")
             return {}
 
