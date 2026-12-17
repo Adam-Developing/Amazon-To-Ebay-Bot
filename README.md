@@ -75,7 +75,7 @@ Run the offline test suite with `pytest`:
 ```bash
 pytest
 ```
-All outbound sockets, HTTP requests, browser launches, and workspace file writes are automatically blocked/isolated by `conftest.py` so tests never touch live services or local credentials.
+All outbound sockets, HTTP requests, browser launches, and workspace file writes are automatically blocked/isolated by `tests/conftest.py` so tests never touch live services or local credentials.
 
 ## Troubleshooting
 
