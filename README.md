@@ -69,6 +69,14 @@ Size: Large | Colour: Blue
 https://www.amazon.co.uk/dp/B07XYZ1234
 ```
 
+## Testing
+
+Run the offline test suite with `pytest`:
+```bash
+pytest
+```
+All outbound sockets, HTTP requests, browser launches, and workspace file writes are automatically blocked/isolated by `conftest.py` so tests never touch live services or local credentials.
+
 ## Troubleshooting
 
 | Issue | Fix |

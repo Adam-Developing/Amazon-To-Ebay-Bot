@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -155,6 +156,28 @@ def _set_bulk_items(items: List[Dict[str, Any]]) -> None:
     _update_bulk_state(items=items, total=len(items), processed=0)
 
 
+def _listing_failure_reason(result: Any) -> str:
+    """Build a short, human-readable reason from a failed list_on_ebay result."""
+    if not isinstance(result, dict):
+        return "Listing failed."
+    message = result.get("message") or result.get("exception")
+    if not message:
+        reasons = []
+        for error in result.get("errors") or []:
+            if not isinstance(error, dict):
+                continue
+            text = str(error.get("long") or error.get("short") or "").strip()
+            if text and text not in reasons:
+                reasons.append(text)
+        # The Best Offer / immediate-payment notice is only a side warning; hide it
+        # when there is a real error to show.
+        real_reasons = [r for r in reasons if "best offer" not in r.lower()]
+        message = " | ".join(real_reasons or reasons)
+    if not message:
+        message = str(result.get("error") or "unknown error").replace("_", " ")
+    return f"Listing failed: {message}"[:300]
+
+
 def _update_bulk_item(index: int, status: str, message: str = "") -> None:
     updated = False
     items_copy = None
@@ -223,7 +246,7 @@ class WebIOBridge(IOBridge):
     def prompt_choice(self, prompt: str, options: List[str]) -> Optional[str]:
         if cancellation_event.is_set() and not self.suppress_cancellation:
             raise OperationCancelled("Operation cancelled by user.")
-        value = _await_prompt("choice", prompt, "", options)
+        value = _await_prompt("choice", prompt, None, options)
         if value is not None:
             return value
         return options[0] if options else None
@@ -238,7 +261,7 @@ class WebIOBridge(IOBridge):
 WEB_IO = WebIOBridge()
 
 
-def _await_prompt(prompt_type: str, prompt: str, default: str, options: List[str]) -> str:
+def _await_prompt(prompt_type: str, prompt: str, default: Optional[str], options: List[str]) -> Optional[str]:
     global PROMPT_COUNTER, ACTIVE_PROMPT
     if cancellation_event.is_set() and not getattr(WEB_IO, "suppress_cancellation", False):
         raise OperationCancelled("Operation cancelled by user.")
@@ -638,6 +661,26 @@ def api_bulk_process():
         WEB_IO.active_window_id = window_id
         _update_bulk_state(running=True, paused=False, cancelled=False, processed=0, total=len(prepared_items))
         bulk_pause_event.set()
+
+        def scrape_bulk_item(index: int, item: Dict[str, Any], total_items: int):
+            display_index = item.get("index", index + 1)
+            bulk_pause_event.wait()
+            if bulk_cancel_event.is_set() or cancellation_event.is_set():
+                raise OperationCancelled("Operation cancelled by user.")
+            _update_bulk_item(index, "Scraping", "Scraping Amazon listing.")
+            WEB_IO.log(f"=== Processing Item {display_index}/{total_items} ===")
+            try:
+                product = scrape_amazon(
+                    item.get("url", ""),
+                    note=item.get("note", ""),
+                    quantity=item.get("quantity", 1),
+                    custom_specifics=item.get("custom_specifics", {}),
+                    io=WEB_IO,
+                )
+                return product, None
+            except RequestException as exc:
+                return None, f"Scrape failed: {exc}"
+
         try:
             ensured = _ensure_ebay_auth()
             if not ensured:
@@ -647,55 +690,74 @@ def api_bulk_process():
             os.makedirs("bulk_products", exist_ok=True)
             processed_count = 0
             total_items = len(prepared_items)
-            for index, item in enumerate(prepared_items):
-                display_index = item.get("index", index + 1)
-                bulk_pause_event.wait()
-                if bulk_cancel_event.is_set() or cancellation_event.is_set():
-                    raise OperationCancelled("Operation cancelled by user.")
-                _set_status("Working", f"Processing item {display_index} of {total_items}.", "working")
-                _update_bulk_item(index, "Scraping", "Scraping Amazon listing.")
-                WEB_IO.log(f"=== Processing Item {display_index}/{total_items} ===")
-                try:
-                    product = scrape_amazon(
-                        item.get("url", ""),
-                        note=item.get("note", ""),
-                        quantity=item.get("quantity", 1),
-                        custom_specifics=item.get("custom_specifics", {}),
-                        io=WEB_IO,
-                    )
-                except RequestException as exc:
-                    message = f"Scrape failed: {exc}"
-                    WEB_IO.log(message)
-                    _update_bulk_item(index, "Failed", message)
-                    continue
-                if not product:
-                    WEB_IO.log(f"Skipping item {display_index} due to scraping failure.")
-                    _update_bulk_item(index, "Failed", "Scrape failed.")
-                    continue
-                with open(
-                    os.path.join("bulk_products", f"product_{display_index}.json"),
-                    "w",
-                    encoding="utf-8",
-                ) as handle:
-                    json.dump(product, handle, indent=2)
-                _update_bulk_item(index, "Listing", "Listing on eBay.")
-                try:
-                    result = list_on_ebay(product, WEB_IO)
-                except RequestException as exc:
-                    message = f"Listing failed: {exc}"
-                    WEB_IO.log(message)
-                    _update_bulk_item(index, "Failed", message)
-                    continue
-                if result.get("ok"):
-                    processed_count += 1
-                    _update_bulk_item(
-                        index,
-                        "Listed",
-                        f"Listed successfully (Item ID {result.get('item_id')}).",
-                    )
-                else:
-                    _update_bulk_item(index, "Failed", "Listing failed.")
-                _update_bulk_state(processed=processed_count)
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="amazon-prefetch") as scrape_executor:
+                scrape_future = scrape_executor.submit(
+                    scrape_bulk_item,
+                    0,
+                    prepared_items[0],
+                    total_items,
+                )
+
+                for index, item in enumerate(prepared_items):
+                    display_index = item.get("index", index + 1)
+                    _set_status("Working", f"Processing item {display_index} of {total_items}.", "working")
+                    product, scrape_error = scrape_future.result()
+
+                    if scrape_error:
+                        WEB_IO.log(scrape_error)
+                        _update_bulk_item(index, "Failed", scrape_error)
+                    elif not product:
+                        WEB_IO.log(f"Skipping item {display_index} due to scraping failure.")
+                        _update_bulk_item(index, "Failed", "Scrape failed.")
+                    else:
+                        with open(
+                            os.path.join("bulk_products", f"product_{display_index}.json"),
+                            "w",
+                            encoding="utf-8",
+                        ) as handle:
+                            json.dump(product, handle, indent=2)
+                        _update_bulk_item(index, "Listing", "Listing on eBay.")
+
+                    # Start fetching the next Amazon product while the current
+                    # product is being submitted to eBay. Only one Amazon
+                    # request is prefetched, so listing order remains stable.
+                    next_scrape_future = None
+                    if index + 1 < total_items:
+                        next_scrape_future = scrape_executor.submit(
+                            scrape_bulk_item,
+                            index + 1,
+                            prepared_items[index + 1],
+                            total_items,
+                        )
+
+                    if product and not scrape_error:
+                        try:
+                            result = list_on_ebay(product, WEB_IO)
+                        except RequestException as exc:
+                            message = f"Listing failed: {exc}"
+                            WEB_IO.log(message)
+                            _update_bulk_item(index, "Failed", message)
+                        else:
+                            if result.get("ok"):
+                                processed_count += 1
+                                dup_result = result.get("result")
+                                existing_id = result.get("existing_item_id")
+                                if dup_result == "duplicate_handled":
+                                    done = []
+                                    if result.get("quantity_updated"):
+                                        done.append(f"quantity now {result.get('updated_quantity')}")
+                                    done.append("note appended" if result.get("note_appended") else "note NOT changed (see log)")
+                                    status_text = f"Duplicate of {existing_id}: {', '.join(done)}."
+                                elif dup_result == "duplicate_skipped":
+                                    status_text = f"Skipped duplicate of {existing_id}."
+                                else:
+                                    status_text = f"Listed successfully (Item ID {result.get('item_id')})."
+                                _update_bulk_item(index, "Listed", status_text)
+                            else:
+                                _update_bulk_item(index, "Failed", _listing_failure_reason(result))
+                        _update_bulk_state(processed=processed_count)
+
+                    scrape_future = next_scrape_future
             if not bulk_cancel_event.is_set() and not cancellation_event.is_set():
                 WEB_IO.log(f"Bulk processing finished. Processed {processed_count} items.")
                 _set_status("Ready", "Bulk processing finished.", "success")

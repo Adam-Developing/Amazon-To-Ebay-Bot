@@ -337,146 +337,563 @@ def get_whats_in_the_box(page) -> list[str]:
     except Exception:
         return []
 
+_DESCRIPTION_PLACEHOLDER_TOKENS = (
+    "grey-pixel.gif",
+    "spacer.gif",
+    "transparent-pixel",
+    "1x1",
+)
+
+
+def _is_placeholder_description_img(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not u or u.startswith("data:"):
+        return True
+    return any(tok in u for tok in _DESCRIPTION_PLACEHOLDER_TOKENS)
+
+
+def _extract_amazon_image_width_hint(url: str) -> Optional[int]:
+    """Extract the intended pixel display width encoded in an Amazon image URL."""
+    if not url:
+        return None
+    m = re.search(r"_S[XLY](\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"_SR(\d+),(\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"__CR\d+,\d+,(\d+),(\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _resolve_description_img_src(img_tag) -> str:
+    """Return the real HTTPS/HTTP image URL for a description <img>, or ''."""
+    candidates = [
+        img_tag.get("src"),
+        img_tag.get("data-src"),
+        img_tag.get("data-lazy-src"),
+        img_tag.get("data-src-la"),
+        img_tag.get("data-a-lazy-src"),
+        img_tag.get("data-old-hires"),
+    ]
+    chosen = ""
+    for cand in candidates:
+        val = (cand or "").strip()
+        if val and not _is_placeholder_description_img(val):
+            chosen = val
+            break
+
+    if not chosen:
+        dyn = (img_tag.get("data-a-dynamic-image") or "").strip()
+        if dyn:
+            try:
+                dyn_map = json.loads(unescape(dyn))
+                if isinstance(dyn_map, dict) and dyn_map:
+                    best_url = max(
+                        dyn_map.items(),
+                        key=lambda kv: (
+                            (kv[1][0] * kv[1][1])
+                            if isinstance(kv[1], (list, tuple)) and len(kv[1]) >= 2
+                            else 0
+                        ),
+                    )[0]
+                    if best_url and not _is_placeholder_description_img(best_url):
+                        chosen = best_url.strip()
+            except Exception:
+                pass
+
+    if not chosen:
+        ns = img_tag.find("noscript") or img_tag.find_next_sibling("noscript")
+        if ns:
+            ns_img = ns.find("img")
+            if ns_img:
+                ns_src = (ns_img.get("src") or "").strip()
+                if ns_src and not _is_placeholder_description_img(ns_src):
+                    chosen = ns_src
+
+    if chosen.startswith("//"):
+        chosen = "https:" + chosen
+    if not chosen or _is_placeholder_description_img(chosen):
+        return ""
+    if not re.match(r"^https?://", chosen, re.IGNORECASE):
+        return ""
+    return chosen
+
+
 def get_product_description(page) -> str:
     """Extract and clean the standard product description from the page,
-    excluding any A+ content/From the manufacturer sections.
+    excluding any A+ content/From the manufacturer sections unless A+ itself
+    carries the Product Description heading. Preserves full-width vertical
+    banner stacking as well as multi-column A+ layouts using inline CSS.
     """
     try:
-        desc_el = None
-        
-        # 1. First look for `#aplus` or `#aplus_feature_div`
+        candidates = []
+
+        # 1. First look for `#aplus` or `#aplus_feature_div` carrying a "Product Description" header
         aplus_div = page.find(id='aplus_feature_div') or page.find(id='aplus')
         if aplus_div:
-            # Check if any header inside it is "Product Description"
             headers = aplus_div.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
-            has_product_description_header = False
-            for h in headers:
-                if "product description" in h.get_text(strip=True).lower():
-                    has_product_description_header = True
-                    break
-            if has_product_description_header:
-                desc_el = aplus_div.find(id='aplus') or aplus_div
-                
-        # 2. Fallback to standard productDescription
-        if not desc_el:
-            desc_el = page.find(id='productDescription')
-            
-        # 3. Fallback to bookDescription
-        if not desc_el:
-            book_div = page.find(id='bookDescription_feature_div')
-            if book_div:
-                desc_el = book_div.find('div', class_='a-expander-content') or book_div
-                
-        # Check if empty or only comments (or not found)
-        if desc_el:
-            text_content = desc_el.get_text(strip=True)
-            if not text_content or text_content.startswith("<!--"):
-                pqv_el = page.find(id='pqv-description')
-                if pqv_el and pqv_el.get_text(strip=True):
-                    desc_el = pqv_el
-        else:
-            pqv_el = page.find(id='pqv-description')
-            if pqv_el and pqv_el.get_text(strip=True):
-                desc_el = pqv_el
+            if any("product description" in h.get_text(strip=True).lower() for h in headers):
+                candidates.append(aplus_div.find(id='aplus') or aplus_div)
 
-        if not desc_el:
+        # 2. Standard productDescription
+        prod_desc_div = page.find(id='productDescription')
+        if prod_desc_div:
+            candidates.append(prod_desc_div)
+
+        # 3. Book description
+        book_div = page.find(id='bookDescription_feature_div')
+        if book_div:
+            candidates.append(book_div.find('div', class_='a-expander-content') or book_div)
+
+        # 4. PQV fallback
+        pqv_el = page.find(id='pqv-description')
+        if pqv_el:
+            candidates.append(pqv_el)
+
+        if not candidates:
             return ""
 
-        import copy
-        from bs4 import Comment
+        from bs4 import Comment, NavigableString, Tag
 
-        el_copy = copy.copy(desc_el)
+        def _clean_candidate(desc_el) -> str:
+            text_content = desc_el.get_text(strip=True)
+            has_content = bool(text_content and not text_content.startswith("<!--")) or bool(desc_el.find('img'))
+            if not has_content:
+                return ""
 
-        # Remove comments
-        for comment in list(el_copy.find_all(string=lambda t: isinstance(t, Comment))):
-            comment.extract()
+            # Parse an isolated subtree so we never mutate `page` and always have `new_tag`
+            el_copy = BeautifulSoup(str(desc_el), 'html.parser')
 
-        # Extract (delete entirely) style, script, and noscript tags
-        for tag in list(el_copy.find_all(['style', 'script', 'noscript'])):
-            tag.extract()
+            # Remove comments
+            for comment in list(el_copy.find_all(string=lambda t: isinstance(t, Comment))):
+                comment.extract()
 
-        # Format aplus-carousel-actions properly (convert navigation tabs to styled horizontal bar)
-        for actions_div in list(el_copy.find_all(class_=lambda x: x and 'aplus-carousel-actions' in x)):
-            labels = []
-            for btn in actions_div.find_all(class_=lambda x: x and ('carousel-label' in x or 'accent2' in x)):
-                txt = btn.get_text(strip=True)
-                if txt and txt not in labels:
-                    labels.append(txt)
-            if not labels:
-                for btn in actions_div.find_all('button'):
+            # Extract script/style first, then resolve lazy-loaded <img> sources before removing <noscript>
+            for tag in list(el_copy.find_all(['style', 'script'])):
+                tag.extract()
+
+            for img in list(el_copy.find_all('img')):
+                if img.find_parent('noscript'):
+                    continue
+                resolved_src = _resolve_description_img_src(img)
+                if resolved_src:
+                    img['src'] = resolved_src
+                else:
+                    img.unwrap()
+
+            for tag in list(el_copy.find_all('noscript')):
+                tag.extract()
+
+            # Format aplus-carousel-actions properly (convert navigation tabs to styled horizontal bar)
+            for actions_div in list(el_copy.find_all(class_=lambda x: x and 'aplus-carousel-actions' in x)):
+                labels = []
+                for btn in actions_div.find_all(class_=lambda x: x and ('carousel-label' in x or 'accent2' in x)):
                     txt = btn.get_text(strip=True)
                     if txt and txt not in labels:
                         labels.append(txt)
-            if labels:
-                new_bar = page.new_tag('p')
-                new_bar['style'] = "background-color: #111; color: #fff; padding: 12px 20px; text-align: center; margin: 15px 0; border-radius: 4px;"
-                for label in labels:
-                    span = page.new_tag('span')
-                    span['style'] = "margin: 0 15px; display: inline-block; font-weight: bold; font-size: 16px; color: #fff; font-family: Arial, sans-serif;"
-                    span.string = label
-                    new_bar.append(span)
-                actions_div.replace_with(new_bar)
+                if not labels:
+                    for btn in actions_div.find_all('button'):
+                        txt = btn.get_text(strip=True)
+                        if txt and txt not in labels:
+                            labels.append(txt)
+                if labels:
+                    new_bar = el_copy.new_tag('p')
+                    new_bar['style'] = "background-color: #111; color: #fff; padding: 12px 20px; text-align: center; margin: 15px 0; border-radius: 4px;"
+                    for label in labels:
+                        span = el_copy.new_tag('span')
+                        span['style'] = "margin: 0 15px; display: inline-block; font-weight: bold; font-size: 16px; color: #fff; font-family: Arial, sans-serif;"
+                        span.string = label
+                        new_bar.append(span)
+                    actions_div.replace_with(new_bar)
+                else:
+                    actions_div.extract()
+
+            # Extract (delete entirely) comparison charts, cross-sell tables, video widgets, and popovers
+            for tag in list(el_copy.find_all(True)):
+                classes = tag.get('class') or []
+                classes_str = " ".join(classes).lower()
+                id_val = (tag.get('id') or '').lower()
+                if any(
+                    term in classes_str or term in id_val
+                    for term in [
+                        'comparison',
+                        'apm-tablemodule',
+                        'add-to-cart',
+                        'video',
+                        'player',
+                        'popover',
+                        'vjs-',
+                        'apm-sidewide',
+                    ]
+                ):
+                    tag.extract()
+
+            # Extract carousel control buttons and pagination elements to avoid leaking next/prev labels, while keeping the slide images
+            for tag in list(el_copy.find_all(True)):
+                classes = tag.get('class') or []
+                if any(c in classes for c in [
+                    'a-carousel-left', 'a-carousel-right',
+                    'aplus-pagination-wrapper', 'aplus-carousel-nav',
+                    'a-carousel-goto-prevpage', 'a-carousel-goto-nextpage',
+                    'aplus-pagination-dots'
+                ]):
+                    tag.extract()
+
+            # Determine target container max-width before stripping Amazon classes
+            has_premium_class = False
+            has_aplus_class = False
+            for tag in el_copy.find_all(True):
+                cls_str = " ".join(tag.get('class') or []).lower()
+                tid = (tag.get('id') or '').lower()
+                if 'premium' in cls_str or 'premium' in tid:
+                    has_premium_class = True
+                if 'aplus' in cls_str or 'aplus' in tid or 'apm-' in cls_str:
+                    has_aplus_class = True
+
+            img_width_hints = [
+                w for w in (
+                    _extract_amazon_image_width_hint(img.get('src') or '')
+                    for img in el_copy.find_all('img')
+                )
+                if w is not None
+            ]
+            if (
+                has_premium_class
+                or (img_width_hints and max(img_width_hints) >= 1200)
+                or sum(1 for w in img_width_hints if 600 <= w <= 850) >= 2
+            ):
+                max_container_width = 1464
+            elif has_aplus_class or img_width_hints:
+                max_container_width = 970
             else:
-                actions_div.extract()
+                max_container_width = 1464
 
-        # Extract (delete entirely) comparison charts, video widgets, and popovers
-        for tag in list(el_copy.find_all(True)):
-            classes = tag.get('class') or []
-            classes_str = " ".join(classes).lower()
-            id_val = (tag.get('id') or '').lower()
-            if any(term in classes_str or term in id_val for term in ['comparison', 'video', 'player', 'popover', 'vjs-', 'apm-sidewide']):
-                tag.extract()
+            def _has_meaningful_content(node) -> bool:
+                if not isinstance(node, Tag):
+                    return bool(str(node).strip())
+                return bool(node.find('img')) or bool(node.get_text(strip=True))
 
-        # Extract carousel control buttons and pagination elements to avoid leaking next/prev labels, while keeping the slide images
-        for tag in list(el_copy.find_all(True)):
-            classes = tag.get('class') or []
-            if any(c in classes for c in [
-                'a-carousel-left', 'a-carousel-right', 
-                'aplus-pagination-wrapper', 'aplus-carousel-nav',
-                'a-carousel-goto-prevpage', 'a-carousel-goto-nextpage',
-                'aplus-pagination-dots'
-            ]):
-                tag.extract()
+            def _contains_full_width_banner(node) -> bool:
+                if not isinstance(node, Tag):
+                    return False
+                banner_tokens = (
+                    'apm-hero-image',
+                    'background-image',
+                    'aplus-3p-fixed-width',
+                    'premium-background-wrapper',
+                    'aplus-card-image',
+                )
+                for t in [node] + list(node.find_all(True)):
+                    cls_s = " ".join(t.get('class') or []).lower()
+                    if any(bt in cls_s for bt in banner_tokens):
+                        return True
+                imgs = [node] if node.name == 'img' else list(node.find_all('img'))
+                for im in imgs:
+                    w = _extract_amazon_image_width_hint(im.get('src') or '')
+                    if w is not None and w >= 900:
+                        return True
+                return False
 
-        # Unwrap any list tags that belong to carousels to avoid ordered/unordered numbers/bullets next to slides
-        for tag in list(el_copy.find_all(['ol', 'ul', 'li'])):
-            classes = tag.get('class') or []
-            classes_str = " ".join(classes).lower()
-            if 'carousel' in classes_str:
-                tag.unwrap()
+            def _apply_flex_row_styles(row_tag, col_tags):
+                ncols = len(col_tags)
+                min_basis = {2: '260px', 3: '200px', 4: '160px'}.get(ncols, '200px')
+                # Center vertically when a 2-column row pairs an image column with a text column
+                if ncols == 2:
+                    img_flags = [bool(c.find('img')) and not bool(c.get_text(strip=True)) for c in col_tags]
+                    align_items = 'center' if sum(img_flags) == 1 else 'flex-start'
+                else:
+                    align_items = 'flex-start'
 
-        allowed_tags = {'p', 'br', 'b', 'i', 'strong', 'em', 'span', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'img'}
+                row_tag.name = 'div'
+                row_tag['data-ebay-layout'] = 'row'
+                row_tag['style'] = (
+                    f"display: flex; flex-wrap: wrap; gap: 16px; "
+                    f"align-items: {align_items}; justify-content: center; margin: 16px 0;"
+                )
+                for col in col_tags:
+                    col_cls = " ".join(col.get('class') or []).lower()
+                    col.name = 'div'
+                    col['data-ebay-layout'] = 'col'
+                    center_text = (
+                        ncols >= 3
+                        or 'center' in col_cls
+                        or not col.get_text(strip=True)
+                    )
+                    align_css = " text-align: center;" if center_text else ""
+                    col['style'] = f"flex: 1 1 {min_basis}; min-width: 0; box-sizing: border-box;{align_css}"
 
-        # Unwrap any non-allowed tags
-        for tag in list(el_copy.find_all(True)):
-            if tag.name not in allowed_tags:
-                tag.unwrap()
-            else:
-                if tag.name == 'img':
-                    # Keep only src and alt (handle lazy-loaded images)
-                    src_val = tag.get('src') or ''
-                    if not src_val or 'grey-pixel.gif' in src_val or 'spacer.gif' in src_val:
-                        real_src = tag.get('data-src') or tag.get('data-lazy-src') or tag.get('data-src-la') or tag.get('data-a-lazy-src')
-                        if real_src:
-                            src_val = real_src
-                    tag.attrs = {'src': src_val, 'alt': tag.get('alt') or ''}
-                elif tag.name in ['p', 'span'] and tag.get('style') and ('background-color' in tag.get('style') or 'margin' in tag.get('style')):
-                    # Keep style for our custom styled tab bar element
-                    pass
+            # Convert multi-column A+ layout tables (e.g. apm-fourthcol-table / apm-eventhirdcol-table) to flex rows
+            for table in reversed(list(el_copy.find_all('table'))):
+                if not table.find('img') or _contains_full_width_banner(table):
+                    continue
+                own_rows = [
+                    tr for tr in table.find_all('tr')
+                    if tr.find_parent('table') == table and _has_meaningful_content(tr)
+                ]
+                if not (1 <= len(own_rows) <= 3):
+                    continue
+                row_cells = [
+                    [cell for cell in tr.find_all(['th', 'td'], recursive=False)]
+                    for tr in own_rows
+                ]
+                ncols = len(row_cells[0]) if row_cells else 0
+                if not (2 <= ncols <= 4) or any(len(rc) != ncols for rc in row_cells):
+                    continue
+
+                row_div = el_copy.new_tag('div')
+                col_divs = []
+                for col_idx in range(ncols):
+                    col_div = el_copy.new_tag('div')
+                    for r_idx in range(len(row_cells)):
+                        cell = row_cells[r_idx][col_idx]
+                        for child in list(cell.contents):
+                            col_div.append(child.extract())
+                    if _has_meaningful_content(col_div):
+                        col_divs.append(col_div)
+                        row_div.append(col_div)
+
+                if len(col_divs) >= 2:
+                    _apply_flex_row_styles(row_div, col_divs)
+                    table.replace_with(row_div)
+
+            # Convert multi-column A+ <div> layouts (Standard A+ & Premium A+) to flex rows (bottom-up)
+            outer_module_classes = {
+                'aplus-module',
+                'celwidget',
+                'aplus-v2',
+                'aplus-standard',
+                'aplus-module-wrapper',
+                'a-carousel-container',
+                'a-carousel-viewport',
+                'a-carousel-row',
+                'a-carousel-row-inner',
+            }
+            row_class_tokens = (
+                'apm-flex',
+                'aplus-cols',
+                'two-column',
+                'three-column',
+                'four-column',
+                'a-ws-row',
+                'premium-aplus-column-row',
+            )
+            col_class_tokens = (
+                'apm-flex-item',
+                'apm-lefthalfcol',
+                'apm-righthalfcol',
+                'apm-leftimage',
+                'apm-rightimage',
+                'apm-sidemodule-image',
+                'apm-sidemodule-text',
+                'apm-fourthcol',
+                'apm-thirdcol',
+                'apm-eventhirdcol',
+                'apm-centerthirdcol',
+                'apm-rightthirdcol',
+                'apm-lefttwothirdswrap',
+                'a-span6',
+                'a-span4',
+                'a-span3',
+                'a-ws-span',
+                'aplus-col-',
+                'premium-aplus-column',
+            )
+
+            for div in reversed(list(el_copy.find_all('div'))):
+                if div.get('data-ebay-layout') or div.find(attrs={'data-ebay-layout': True}):
+                    continue
+                div_classes = [c.lower() for c in (div.get('class') or [])]
+                if any(c in outer_module_classes for c in div_classes):
+                    continue
+                if _contains_full_width_banner(div):
+                    continue
+
+                direct_tags = list(div.find_all(recursive=False))
+                meaningful_children = [c for c in direct_tags if _has_meaningful_content(c)]
+                if not (2 <= len(meaningful_children) <= 4):
+                    continue
+                if any(
+                    any(mc in outer_module_classes for mc in (c.get('class') or []))
+                    for c in meaningful_children
+                ):
+                    continue
+
+                div_cls_str = " ".join(div_classes)
+                # A column item itself (e.g. apm-flex-item-third-width, apm-fourthcol) is never a row container
+                if any(tok in div_cls_str for tok in col_class_tokens):
+                    continue
+                is_explicit_row = (
+                    'apm-flex' in div_classes
+                    or any(tok in div_cls_str for tok in row_class_tokens if tok != 'apm-flex')
+                )
+                col_matched_count = sum(
+                    1 for c in meaningful_children
+                    if any(tok in " ".join(c.get('class') or []).lower() for tok in col_class_tokens)
+                )
+                is_explicit_cols = col_matched_count >= 2
+
+                is_two_col_feature = False
+                if len(meaningful_children) == 2 and div.find('img'):
+                    if 'apm-sidemodule' in div_cls_str:
+                        is_two_col_feature = True
+                    elif all(c.name == 'div' for c in meaningful_children):
+                        sub_imgs = div.find_all('img')
+                        sub_hints = [_extract_amazon_image_width_hint(im.get('src') or '') for im in sub_imgs]
+                        if sub_hints and all(w is not None and 200 <= w <= 850 for w in sub_hints):
+                            is_two_col_feature = True
+
+                if not (is_explicit_row or is_explicit_cols or is_two_col_feature):
+                    continue
+
+                # Drop empty spacer/clearfix children inside this row
+                for c in direct_tags:
+                    if c not in meaningful_children:
+                        c.extract()
+
+                # Preserve visual left/right order when Amazon used float:right on the first DOM child
+                if len(meaningful_children) == 2:
+                    c0_cls = " ".join(meaningful_children[0].get('class') or []).lower()
+                    c1_cls = " ".join(meaningful_children[1].get('class') or []).lower()
+                    right_tokens = ('imageright', 'floatright', 'righthalfcol', 'rightthirdcol', 'rightimage')
+                    if any(rt in c0_cls for rt in right_tokens) and 'right' not in c1_cls:
+                        div.append(meaningful_children[0].extract())
+                        meaningful_children = [meaningful_children[1], meaningful_children[0]]
+
+                _apply_flex_row_styles(div, meaningful_children)
+
+            # Convert carousel lists/slides cleanly instead of leaking list bullets or inline-wrapping slides
+            for tag in list(el_copy.find_all(['ol', 'ul', 'li'])):
+                classes = tag.get('class') or []
+                classes_str = " ".join(classes).lower()
+                if 'carousel' in classes_str:
+                    if tag.name == 'li':
+                        if not _has_meaningful_content(tag):
+                            tag.extract()
+                        elif tag.get_text(strip=True):
+                            tag.name = 'div'
+                            tag['data-ebay-layout'] = 'slide'
+                            tag['style'] = 'margin: 12px 0;'
+                        else:
+                            tag.unwrap()
+                    else:
+                        tag.unwrap()
+
+            # Preserve bold styling on <span class="a-text-bold"> before stripping classes
+            for span in list(el_copy.find_all('span')):
+                span_cls = " ".join(span.get('class') or []).lower()
+                if 'a-text-bold' in span_cls or 'apm-text-bold' in span_cls:
+                    span.name = 'strong'
+
+            allowed_tags = {
+                'div', 'p', 'br', 'b', 'i', 'strong', 'em', 'span',
+                'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'img'
+            }
+
+            # Unwrap non-allowed tags, unwrap redundant wrapper divs/image-only paragraphs, and style <img>
+            for tag in list(el_copy.find_all(True)):
+                if tag.name not in allowed_tags:
+                    tag.unwrap()
+                    continue
+
+                if tag.name == 'div':
+                    layout_role = tag.get('data-ebay-layout')
+                    if layout_role in ('row', 'col', 'slide') and tag.get('style'):
+                        tag.attrs = {'style': tag['style'], 'data-ebay-layout': layout_role}
+                    else:
+                        tag.unwrap()
+                elif tag.name == 'img':
+                    src_val = (tag.get('src') or '').strip()
+                    if not src_val or _is_placeholder_description_img(src_val):
+                        tag.extract()
+                        continue
+                    alt_val = tag.get('alt') or ''
+                    in_col = tag.find_parent(attrs={'data-ebay-layout': 'col'}) is not None
+                    if in_col:
+                        img_style = "display: block; max-width: 100%; height: auto; margin: 0 auto;"
+                    else:
+                        w_hint = _extract_amazon_image_width_hint(src_val)
+                        if w_hint is None or w_hint >= 900:
+                            img_style = "display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto;"
+                        else:
+                            img_style = "display: block; max-width: 100%; height: auto; margin: 12px auto;"
+                    tag.attrs = {'src': src_val, 'alt': alt_val, 'style': img_style}
+                elif tag.name == 'p':
+                    style_val = tag.get('style') or ''
+                    if 'background-color' in style_val:
+                        # Keep custom styled carousel navigation bar
+                        tag.attrs = {'style': style_val}
+                    elif tag.find('img') and not tag.get_text(strip=True) and not tag.find('br'):
+                        in_col = tag.find_parent(attrs={'data-ebay-layout': 'col'}) is not None
+                        if in_col:
+                            tag.attrs = {'style': 'margin: 0 0 8px;'}
+                        else:
+                            # Unwrap image-only <p> outside columns so browser <p> margins don't split stacked banners
+                            tag.unwrap()
+                    else:
+                        tag.attrs = {}
+                elif tag.name == 'span' and tag.get('style') and 'margin' in tag.get('style'):
+                    tag.attrs = {'style': tag['style']}
                 else:
                     tag.attrs = {}
 
-        cleaned_html = "".join([str(c) for c in el_copy.contents]).strip()
+            # Remove temporary data-ebay-layout markers and prune empty tags
+            for tag in list(el_copy.find_all(True)):
+                tag.attrs.pop('data-ebay-layout', None)
 
-        # Check if the extracted text content is empty (excluding comments/whitespace)
-        temp_soup = BeautifulSoup(cleaned_html, 'html.parser')
-        if not temp_soup.get_text(strip=True):
-            return ""
+            for _ in range(3):
+                for tag in list(el_copy.find_all(True)):
+                    if tag.name in ('img', 'br'):
+                        continue
+                    if not tag.find(['img', 'br']) and not tag.get_text(strip=True):
+                        tag.extract()
 
-        return cleaned_html
+            # Remove pure-whitespace text nodes between block/image siblings so consecutive banners stack seamlessly
+            block_like = {'div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'img'}
+            for text_node in list(el_copy.find_all(string=True)):
+                if isinstance(text_node, NavigableString) and not text_node.strip():
+                    prev_sib = text_node.previous_sibling
+                    next_sib = text_node.next_sibling
+                    prev_is_block = prev_sib is None or (isinstance(prev_sib, Tag) and prev_sib.name in block_like)
+                    next_is_block = next_sib is None or (isinstance(next_sib, Tag) and next_sib.name in block_like)
+                    if prev_is_block and next_is_block:
+                        text_node.extract()
+
+            plain_txt = el_copy.get_text(" ", strip=True).lower()
+            if not el_copy.find('img') and plain_txt in ("", "product description", "description"):
+                return ""
+
+            # Wrap visual descriptions (containing images or multi-column flex rows) in a centered max-width container,
+            # keeping any leading "Product Description" heading aligned at the top outside the container.
+            has_visual_layout = bool(el_copy.find('img')) or bool(el_copy.find('div'))
+            if has_visual_layout:
+                top_nodes = [n for n in list(el_copy.contents) if not (isinstance(n, NavigableString) and not n.strip())]
+                leading_header_html = ""
+                if (
+                    top_nodes
+                    and isinstance(top_nodes[0], Tag)
+                    and top_nodes[0].name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6')
+                    and top_nodes[0].get_text(strip=True).lower() in ('product description', 'description')
+                ):
+                    leading_header_html = str(top_nodes[0])
+                    top_nodes = top_nodes[1:]
+
+                body_inner = "".join(str(n) for n in top_nodes).strip()
+                if body_inner:
+                    wrapper_style = f"max-width: {max_container_width}px; margin: 0 auto;"
+                    return f'{leading_header_html}<div style="{wrapper_style}">{body_inner}</div>'
+
+            return "".join([str(c) for c in el_copy.contents]).strip()
+
+        for cand in candidates:
+            cleaned = _clean_candidate(cand)
+            if cleaned:
+                return cleaned
+        return ""
     except Exception:
         return ""
-
 
 # Public API
 

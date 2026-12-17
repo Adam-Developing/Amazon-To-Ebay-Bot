@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -29,14 +30,19 @@ OPEN_LISTING_PAGE = os.getenv("OPEN_LISTING_PAGE", "edit").strip().lower()
 EBAY_MEDIA_IMAGE_ENDPOINT = "https://apim.ebay.com/commerce/media/v1_beta/image/create_image_from_url"
 EBAY_MEDIA_REQUEST_TIMEOUT_SECONDS = 60
 EBAY_IMAGE_UPLOAD_WORKERS = 8
+# eBay's image fetcher intermittently fails to download valid Amazon images
+# (error 190204), especially when many are requested at once. Retry with backoff.
+EBAY_IMAGE_UPLOAD_RETRY_DELAYS = (2.0, 5.0)
+_RETRYABLE_EBAY_IMAGE_ERROR_IDS = ("190204",)
 
 
 class EbayImageHostingError(RuntimeError):
     """Raised when an image cannot be copied to eBay Picture Services."""
 
-    def __init__(self, message: str, source_url: str):
+    def __init__(self, message: str, source_url: str, retryable: bool = False):
         super().__init__(message)
         self.source_url = source_url
+        self.retryable = retryable
 
 
 def _is_ebay_hosted_image_url(url: str) -> bool:
@@ -81,10 +87,28 @@ def _ebay_rest_error_message(response: requests.Response) -> str:
 
 
 def _upload_image_to_ebay(source_url: str, user_token: str) -> str:
-    """Copy one externally hosted image to eBay Picture Services (EPS)."""
+    """Copy one externally hosted image to EPS, retrying transient failures."""
     if _is_ebay_hosted_image_url(source_url):
         return source_url
 
+    attempts = len(EBAY_IMAGE_UPLOAD_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            return _upload_image_to_ebay_once(source_url, user_token)
+        except EbayImageHostingError as exc:
+            retryable = getattr(exc, "retryable", False)
+            if not retryable or attempt >= attempts - 1:
+                if attempt:
+                    raise EbayImageHostingError(
+                        f"{exc} (after {attempt + 1} attempts)", source_url
+                    ) from exc
+                raise
+            time.sleep(EBAY_IMAGE_UPLOAD_RETRY_DELAYS[attempt])
+    raise EbayImageHostingError("eBay Picture Services upload failed.", source_url)
+
+
+def _upload_image_to_ebay_once(source_url: str, user_token: str) -> str:
+    """Single attempt to copy one externally hosted image to EPS."""
     headers = {
         "Authorization": f"Bearer {user_token}",
         "Accept": "application/json",
@@ -98,13 +122,21 @@ def _upload_image_to_ebay(source_url: str, user_token: str) -> str:
             timeout=EBAY_MEDIA_REQUEST_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:
-        raise EbayImageHostingError(f"Could not contact eBay Picture Services: {exc}", source_url) from exc
+        raise EbayImageHostingError(
+            f"Could not contact eBay Picture Services: {exc}", source_url, retryable=True
+        ) from exc
 
     if response.status_code != 201:
         detail = _ebay_rest_error_message(response)
+        retryable = (
+            response.status_code == 429
+            or response.status_code >= 500
+            or any(error_id in detail for error_id in _RETRYABLE_EBAY_IMAGE_ERROR_IDS)
+        )
         raise EbayImageHostingError(
             f"eBay Picture Services rejected the image: {detail}",
             source_url,
+            retryable=retryable,
         )
 
     try:
@@ -125,7 +157,12 @@ def _upload_image_to_ebay(source_url: str, user_token: str) -> str:
 
 
 def _host_images_on_ebay(source_urls: list[str], user_token: str, io: IOBridge) -> dict[str, str]:
-    """Upload distinct source URLs to EPS and return source-to-eBay URL mappings."""
+    """Upload distinct source URLs to EPS and return source-to-eBay URL mappings.
+
+    An image that still fails after retries is logged (with its URL and eBay's
+    reason) and left out of the mapping, so one bad image does not abort the
+    whole listing. Callers decide whether the remaining images are sufficient.
+    """
     distinct_urls = list(dict.fromkeys(source_urls))
     mapping: dict[str, str] = {}
     total = len(distinct_urls)
@@ -137,6 +174,7 @@ def _host_images_on_ebay(source_urls: list[str], user_token: str, io: IOBridge) 
         f"Copying {total} image(s) to eBay Picture Services "
         f"with {worker_count} parallel upload(s)…"
     )
+    failed: list[str] = []
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ebay-image") as executor:
         futures = {
             executor.submit(_upload_image_to_ebay, source_url, user_token): source_url
@@ -146,7 +184,12 @@ def _host_images_on_ebay(source_urls: list[str], user_token: str, io: IOBridge) 
         try:
             for future in as_completed(futures):
                 source_url = futures[future]
-                mapping[source_url] = future.result()
+                try:
+                    mapping[source_url] = future.result()
+                except EbayImageHostingError as exc:
+                    failed.append(source_url)
+                    io.log(f"WARNING: Skipping image {source_url} — {exc}")
+                    continue
                 completed += 1
                 io.log(f"Hosted {completed}/{total} image(s) on eBay…")
         except Exception:
@@ -154,7 +197,10 @@ def _host_images_on_ebay(source_urls: list[str], user_token: str, io: IOBridge) 
                 pending.cancel()
             raise
 
-    io.log(f"All {total} image(s) are hosted by eBay.")
+    if failed:
+        io.log(f"{len(mapping)}/{total} image(s) hosted by eBay; {len(failed)} skipped.")
+    else:
+        io.log(f"All {total} image(s) are hosted by eBay.")
     return mapping
 
 
@@ -173,8 +219,48 @@ def _description_image_urls(html: str) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
+def _ebay_description_image_url(url: str) -> str:
+    """Return a high-resolution (up to 1600px) eBay CDN URL for HTML descriptions.
+
+    eBay Picture Services (`create_image_from_url`) often returns a 400px-500px
+    default URL (`/.../z/<HASH>/$_1.JPG?set_id=8800005007` or `/images/g/<HASH>/s-l500.jpg`).
+    While `<PictureURL>` in `AddItem` expects the raw EPS URL, embedding that URL
+    directly inside `<Description>` `<img src="...">` renders a small thumbnail.
+    Upgrading to `/images/g/<HASH>/s-l1600.<ext>` serves up to 1600px cleanly.
+    """
+    u = (url or "").strip()
+    if not u or not _is_ebay_hosted_image_url(u):
+        return u
+
+    legacy_match = re.match(
+        r"^(https?://[^/]+)/00/s/[^/]+/z/(?P<hash>[^/?#]+)/\$_\d+\.(?P<ext>[A-Za-z0-9]+)(?:[?#].*)?$",
+        u,
+        re.IGNORECASE,
+    )
+    if legacy_match:
+        host = legacy_match.group(1)
+        img_hash = legacy_match.group("hash")
+        ext = legacy_match.group("ext").lower()
+        if ext == "jpeg":
+            ext = "jpg"
+        return f"{host}/images/g/{img_hash}/s-l1600.{ext}"
+
+    def _upgrade_sl(match: re.Match) -> str:
+        prefix = match.group(1)
+        size = int(match.group(2))
+        return f"{prefix}{max(size, 1600)}"
+
+    return re.sub(
+        r"(/images/g/[^/?#]+/s-l)(\d+)(?=\.[A-Za-z0-9]+(?:[?#]|$))",
+        _upgrade_sl,
+        u,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
 def _replace_description_image_urls(html: str, hosted_urls: dict[str, str]) -> str:
-    """Replace description image sources and discard alternate external sources."""
+    """Replace description image sources with high-res eBay CDN URLs and discard external sources."""
     if not html:
         return html
     from bs4 import BeautifulSoup
@@ -184,11 +270,15 @@ def _replace_description_image_urls(html: str, hosted_urls: dict[str, str]) -> s
         source_url = str(image.get("src", "") or "").strip()
         ebay_url = hosted_urls.get(source_url)
         if ebay_url:
-            image["src"] = ebay_url
+            image["src"] = _ebay_description_image_url(ebay_url)
             # Prevent lazy-loading/srcset attributes from retaining an Amazon URL.
             for attribute in ("srcset", "data-src", "data-old-hires", "data-a-dynamic-image"):
                 image.attrs.pop(attribute, None)
-        elif not _is_ebay_hosted_image_url(source_url):
+        elif _is_ebay_hosted_image_url(source_url):
+            image["src"] = _ebay_description_image_url(source_url)
+            for attribute in ("srcset", "data-src", "data-old-hires", "data-a-dynamic-image"):
+                image.attrs.pop(attribute, None)
+        else:
             # Do not leave an externally hosted image in the final eBay description.
             image.extract()
     return "".join(str(child) for child in soup.contents).strip()
@@ -279,6 +369,36 @@ def _parse_duplicate_listing_item_id(errors: list[dict]) -> str | None:
     return None
 
 
+def _logged_seller_note_history(item_id: str) -> str | None:
+    """Rebuild an item's note from local listing logs (fallback when eBay can't be read).
+
+    Returns the distinct notes recorded for this item in listing order, or None if
+    the item never appears in the log.
+    """
+    log_path = Path("logs") / "listings.jsonl"
+    item_id = str(item_id or "").strip()
+    if not item_id or not log_path.exists():
+        return None
+    notes: list[str] = []
+    found = False
+    try:
+        with log_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if item_id not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                found = True
+                note = str(record.get("seller_note") or "").strip()
+                if note and note not in notes:
+                    notes.append(note)
+    except OSError:
+        return None
+    return "\n".join(notes) if found else None
+
+
 def _handle_duplicate_listing(
     *,
     io: IOBridge,
@@ -353,15 +473,29 @@ def _handle_duplicate_listing(
             )
 
     if do_note and attempted_note:
+        new_note = attempted_note.strip()
         existing_note = get_seller_note(existing_item_id, user_token, app_id, dev_id, cert_id, io)
-        if existing_note:
-            updated_note = (existing_note.rstrip() + "\n" + attempted_note.strip()).strip()
+        if existing_note is None:
+            existing_note = _logged_seller_note_history(existing_item_id)
+            if existing_note is not None:
+                io.log("Using the note history saved in logs/listings.jsonl instead.")
+        if existing_note is None:
+            # Never overwrite a note we could not read: SetUserNotes replaces the whole note.
+            success_note = False
+            io.log(
+                f"WARNING: Seller note NOT changed on {existing_item_id} because its current note could not be read. "
+                f"Add this manually: {new_note}"
+            )
         else:
-            updated_note = attempted_note.strip()
-        success_note = set_seller_note(existing_item_id, updated_note, user_token, app_id, dev_id, cert_id, io)
-        # CentralFunctions.set_seller_note currently returns None; treat as success if no exception logged.
-        if success_note is None:
-            success_note = True
+            existing_lines = [line.strip() for line in existing_note.splitlines() if line.strip()]
+            if new_note in existing_lines:
+                io.log(f"Seller note on {existing_item_id} already contains: {new_note}")
+                success_note = True
+            else:
+                updated_note = (existing_note.rstrip() + "\n" + new_note).strip() if existing_note else new_note
+                success_note = set_seller_note(existing_item_id, updated_note, user_token, app_id, dev_id, cert_id, io)
+                if success_note:
+                    io.log(f"Seller note on {existing_item_id} is now: {updated_note!r}")
 
     io.open_url(_build_listing_open_url(existing_item_id))
 
@@ -376,7 +510,7 @@ def _handle_duplicate_listing(
 
 
 BANNED_PHRASES = [
-    r"warranty",
+    r"warrant(?:y|ies)",
     r"customer support",
     r"customer service",
     r"contact us",
@@ -414,6 +548,13 @@ def sanitize_description_html(html_str: str) -> str:
     try:
         from bs4 import BeautifulSoup, NavigableString
         soup = BeautifulSoup(html_str, "html.parser")
+
+        # A table row is a single fact, even when its label and value are split
+        # across several cells/text nodes. Remove the complete row if any of its
+        # visible text contains a banned phrase instead of leaving orphaned cells.
+        for row in list(soup.find_all("tr")):
+            if _BANNED_RE.search(row.get_text(" ", strip=True)):
+                row.decompose()
         
         # We find all NavigableString elements
         for text_node in list(soup.find_all(string=True)):
@@ -450,6 +591,153 @@ def sanitize_description_html(html_str: str) -> str:
                     tag.extract()
 
         return "".join([str(c) for c in soup.contents]).strip()
+    except Exception:
+        return html_str
+
+
+def _extract_image_width_hint(url: str) -> int | None:
+    """Extract intended display width from Amazon image URL modifiers when available."""
+    if not url:
+        return None
+    m = re.search(r"_S[XLY](\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"_SR(\d+),(\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"__CR\d+,\d+,(\d+),(\d+)_", url, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def format_product_description_html(html_str: str) -> str:
+    """Ensure product description images have responsive block/column inline styles.
+
+    This normalizes legacy/unformatted description HTML (such as pre-scraped JSON
+    files with bare `<img>` tags separated by whitespace) so full-width A+ banners
+    stack vertically edge-to-edge instead of rendering side-by-side as small inline
+    images, while remaining idempotent on already-styled HTML from `amazon.py`.
+    """
+    if not html_str or "<img" not in html_str.lower():
+        return html_str
+    try:
+        from bs4 import BeautifulSoup, NavigableString, Tag
+
+        soup = BeautifulSoup(html_str, "html.parser")
+        placeholder_tokens = ("grey-pixel.gif", "spacer.gif", "transparent-pixel", "1x1")
+
+        def _is_placeholder(u: str) -> bool:
+            low = (u or "").strip().lower()
+            return (not low) or low.startswith("data:") or any(t in low for t in placeholder_tokens)
+
+        for img in list(soup.find_all("img")):
+            src = (img.get("src") or "").strip()
+            if _is_placeholder(src):
+                fallback = (
+                    img.get("data-src")
+                    or img.get("data-lazy-src")
+                    or img.get("data-src-la")
+                    or img.get("data-a-lazy-src")
+                    or img.get("data-old-hires")
+                    or ""
+                ).strip()
+                if fallback.startswith("//"):
+                    fallback = "https:" + fallback
+                if fallback and not _is_placeholder(fallback) and re.match(r"^https?://", fallback, re.IGNORECASE):
+                    src = fallback
+                    img["src"] = src
+                else:
+                    img.extract()
+                    continue
+
+            existing_style = (img.get("style") or "").strip()
+            if "display" in existing_style.lower():
+                continue
+
+            in_flex_col = any(
+                "flex:" in (anc.get("style") or "").lower()
+                for anc in img.parents
+                if isinstance(anc, Tag) and anc.name == "div"
+            )
+            if in_flex_col:
+                img["style"] = "display: block; max-width: 100%; height: auto; margin: 0 auto;"
+            else:
+                w_hint = _extract_image_width_hint(src)
+                if w_hint is None or w_hint >= 900:
+                    img["style"] = "display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto;"
+                else:
+                    img["style"] = "display: block; max-width: 100%; height: auto; margin: 12px auto;"
+
+        if not soup.find("img"):
+            return "".join(str(c) for c in soup.contents).strip()
+
+        # Unwrap unstyled image-only <p> tags outside flex columns so <p> margins don't split stacked banners
+        for p in list(soup.find_all("p")):
+            if p.get("style"):
+                continue
+            if p.find("img") and not p.get_text(strip=True) and not p.find("br"):
+                in_flex_col = any(
+                    "flex:" in (anc.get("style") or "").lower()
+                    for anc in p.parents
+                    if isinstance(anc, Tag) and anc.name == "div"
+                )
+                if not in_flex_col:
+                    p.unwrap()
+
+        # Prune empty inline/block tags (e.g. stray <span></span> between images)
+        for _ in range(2):
+            for tag in list(soup.find_all(True)):
+                if tag.name in ("img", "br"):
+                    continue
+                if not tag.find(["img", "br"]) and not tag.get_text(strip=True):
+                    tag.extract()
+
+        # Remove pure-whitespace text nodes between adjacent block/image siblings
+        block_like = {"div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "img"}
+        for text_node in list(soup.find_all(string=True)):
+            if isinstance(text_node, NavigableString) and not text_node.strip():
+                prev_sib = text_node.previous_sibling
+                next_sib = text_node.next_sibling
+                prev_is_block = prev_sib is None or (isinstance(prev_sib, Tag) and prev_sib.name in block_like)
+                next_is_block = next_sib is None or (isinstance(next_sib, Tag) and next_sib.name in block_like)
+                if prev_is_block and next_is_block:
+                    text_node.extract()
+
+        has_max_width_wrapper = any(
+            "max-width" in (d.get("style") or "").lower()
+            for d in soup.find_all("div", recursive=False)
+        )
+        if not has_max_width_wrapper:
+            hints = [
+                w for w in (_extract_image_width_hint(im.get("src") or "") for im in soup.find_all("img"))
+                if w is not None
+            ]
+            if (
+                not hints
+                or max(hints) >= 1200
+                or sum(1 for w in hints if 600 <= w <= 850) >= 2
+            ):
+                max_w = 1464
+            else:
+                max_w = 970
+
+            top_nodes = [n for n in list(soup.contents) if not (isinstance(n, NavigableString) and not n.strip())]
+            leading_header_html = ""
+            if (
+                top_nodes
+                and isinstance(top_nodes[0], Tag)
+                and top_nodes[0].name in ("h1", "h2", "h3", "h4", "h5", "h6")
+                and top_nodes[0].get_text(strip=True).lower() in ("product description", "description")
+            ):
+                leading_header_html = str(top_nodes[0])
+                top_nodes = top_nodes[1:]
+
+            body_inner = "".join(str(n) for n in top_nodes).strip()
+            if body_inner:
+                return f'{leading_header_html}<div style="max-width: {max_w}px; margin: 0 auto;">{body_inner}</div>'
+
+        return "".join(str(c) for c in soup.contents).strip()
     except Exception:
         return html_str
 
@@ -506,6 +794,11 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
             price_variable = float(entered)
         except Exception:
             price_variable = -1.0
+
+    if price_variable <= 0:
+        message = "No valid price was found on Amazon or entered, so the item was not listed."
+        io.log(f"Listing stopped: {message}")
+        return {"ok": False, "error": "missing_price", "message": message}
 
     discount_value = data.get('discount_value', -1.0)
     try:
@@ -626,6 +919,7 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
     amazon_description = data.get('description', '') or ''
     if amazon_description:
         safe_description = sanitize_description_html(amazon_description)
+        safe_description = format_product_description_html(safe_description)
         if safe_description:
             from bs4 import BeautifulSoup
             try:
@@ -716,6 +1010,11 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
     if product_desc_html:
         html_description += product_desc_html
 
+    # Run a final pass over the complete eBay description. This catches rows
+    # assembled above whose key contains a banned phrase even when the value
+    # does not.
+    html_description = sanitize_description_html(html_description)
+
     # --- Credentials & tokens ---
     app_id = os.getenv("EBAY_CLIENT_ID")
     cert_id = os.getenv("EBAY_CLIENT_SECRET")
@@ -731,16 +1030,33 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
             f"ERROR: Token file (ebay_tokens.json) is missing or malformed: {e}. Use the GUI to initialize tokens first.")
         return {"ok": False, "error": "missing_tokens"}
 
-    # Copy gallery and description images into eBay Picture Services before
-    # creating the listing. The AddItem payload therefore contains eBay-hosted
-    # URLs instead of depending on Amazon (or another external image host).
+    # Image hosting and eBay category/specific discovery are independent, so
+    # run the image work in the background while the main thread performs the
+    # category work (and any user prompts). This removes their serial latency.
     description_image_urls = _description_image_urls(html_description)
+    media_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ebay-media-batch")
+    hosted_images_future = media_executor.submit(
+        _host_images_on_ebay,
+        image_urls_array + description_image_urls,
+        user_token,
+        io,
+    )
+
     try:
-        hosted_image_urls = _host_images_on_ebay(
-            image_urls_array + description_image_urls,
-            user_token,
-            io,
-        )
+        # Category & specifics discovery
+        categoryTree = categoryTreeID(applicationToken)
+        # Use the full title when trying to detect the category (more context helps).
+        catID = categoryID(applicationToken, categoryTree, full_title)
+        if not amazon_open:
+            amazonUrl = data.get("URL", "Unknown")
+            if amazonUrl != "Unknown":
+                io.open_url(amazonUrl)
+                amazon_open = True
+
+        itemSpecifics = get_item_specifics(applicationToken, categoryTree, catID, data, io)
+
+        # Both branches must finish before building the AddItem payload.
+        hosted_image_urls = hosted_images_future.result()
     except EbayImageHostingError as exc:
         message = str(exc)
         io.log(f"Listing stopped: {message}")
@@ -750,21 +1066,18 @@ def _list_on_ebay_impl(data: Dict[str, Any], io: IOBridge) -> Dict[str, Any]:
             "message": message,
             "source_url": exc.source_url,
         }
+    finally:
+        media_executor.shutdown(wait=True, cancel_futures=True)
 
-    image_urls_array = [hosted_image_urls[url] for url in image_urls_array]
+    image_urls_array = [hosted_image_urls[url] for url in image_urls_array if url in hosted_image_urls]
+    if not image_urls_array:
+        message = (
+            "eBay could not download any of the Amazon product photos "
+            "(see the WARNING lines above for each URL and reason)."
+        )
+        io.log(f"Listing stopped: {message}")
+        return {"ok": False, "error": "image_upload_failed", "message": message}
     html_description = _replace_description_image_urls(html_description, hosted_image_urls)
-
-    # Category & specifics discovery
-    categoryTree = categoryTreeID(applicationToken)
-    # Use the full title when trying to detect the category (more context helps).
-    catID = categoryID(applicationToken, categoryTree, full_title)
-    if not amazon_open:
-        amazonUrl = data.get("URL", "Unknown")
-        if amazonUrl != "Unknown":
-            io.open_url(amazonUrl)
-            amazon_open = True
-
-    itemSpecifics = get_item_specifics(applicationToken, categoryTree, catID, data, io)
 
     # Merge in custom specifics from JSON
     custom_json_specifics = data.get('customSpecifics', {}) or {}

@@ -1,4 +1,5 @@
 import os
+import threading
 
 import requests
 import xml.etree.ElementTree as ET
@@ -8,6 +9,10 @@ from ui_bridge import IOBridge  # added
 from gemini_helper import suggest_item_specifics_with_gemini
 
 load_dotenv()
+
+_CATEGORY_TREE_CACHE = {}
+_TAXONOMY_CACHE = {}
+_METADATA_CACHE_LOCK = threading.Lock()
 # ---- eBay aspect key mapping (edit here) ------------------------------------
 # Left side: various inputs you might see (Amazon, bulk, user paste)
 # Right side: the final eBay aspect name to send.
@@ -92,6 +97,11 @@ def categoryTreeID(access_token):
     """
     Fetches the default category tree ID from the eBay API for the GB marketplace.
     """
+    with _METADATA_CACHE_LOCK:
+        cached_tree_id = _CATEGORY_TREE_CACHE.get("EBAY_GB")
+    if cached_tree_id is not None:
+        return cached_tree_id
+
     headers = {
         'Authorization': 'Bearer ' + access_token,
     }
@@ -118,6 +128,9 @@ def categoryTreeID(access_token):
 
     except Exception:
         categoryTreeId = 3
+
+    with _METADATA_CACHE_LOCK:
+        _CATEGORY_TREE_CACHE["EBAY_GB"] = categoryTreeId
     return categoryTreeId
 
 
@@ -177,13 +190,23 @@ def get_item_specifics(token, category_tree_id, category_id, product_data, io: I
         io.log("--- Populating Item Specifics ---")
 
         # ---------- 1) Fetch taxonomy first ----------
-        tx_resp = requests.get(
-            f"https://api.ebay.com/commerce/taxonomy/v1/category_tree/{category_tree_id}/get_item_aspects_for_category",
-            params={"category_id": category_id},
-            headers=headers
-        )
-        tx_resp.raise_for_status()
-        taxonomy = tx_resp.json()
+        taxonomy_cache_key = (str(category_tree_id), str(category_id))
+        with _METADATA_CACHE_LOCK:
+            taxonomy = _TAXONOMY_CACHE.get(taxonomy_cache_key)
+
+        if taxonomy is None:
+            tx_resp = requests.get(
+                f"https://api.ebay.com/commerce/taxonomy/v1/category_tree/{category_tree_id}/get_item_aspects_for_category",
+                params={"category_id": category_id},
+                headers=headers
+            )
+            tx_resp.raise_for_status()
+            taxonomy = tx_resp.json()
+            with _METADATA_CACHE_LOCK:
+                _TAXONOMY_CACHE[taxonomy_cache_key] = taxonomy
+        else:
+            io.log("Using cached eBay taxonomy aspects.")
+
         allowed_aspects = {a['localizedAspectName'] for a in taxonomy.get('aspects', [])}
 
         # ---------- 2) Inputs ----------
@@ -244,7 +267,29 @@ def get_item_specifics(token, category_tree_id, category_id, product_data, io: I
         # ---------- 6) Validate against taxonomy & prompt as needed ----------
         taxonomy_aspects = taxonomy.get('aspects', []) if taxonomy else []
         required_aspects = [a for a in taxonomy_aspects if (a.get('aspectConstraint', {}) or {}).get('aspectRequired', False)]
-        ai_suggestions = suggest_item_specifics_with_gemini(product_data, required_aspects)
+
+        # Only call Gemini for required aspects that still need a usable value.
+        # Previously every listing paid the AI latency even when Amazon/custom
+        # data had already supplied all required specifics.
+        unresolved_required_aspects = []
+        for aspect in required_aspects:
+            name = aspect.get('localizedAspectName')
+            if not name or not has_value_for(name):
+                unresolved_required_aspects.append(aspect)
+                continue
+
+            mode = (aspect.get('aspectConstraint', {}) or {}).get('aspectMode')
+            options = [ov.get('localizedValue') for ov in (aspect.get('aspectValues') or [])] or []
+            if mode == 'SELECTION_ONLY' and options:
+                current_value = str(item_specifics.get(name, ''))
+                if not any(current_value.lower() == str(option or '').lower() for option in options):
+                    unresolved_required_aspects.append(aspect)
+
+        ai_suggestions = (
+            suggest_item_specifics_with_gemini(product_data, unresolved_required_aspects)
+            if unresolved_required_aspects
+            else {}
+        )
         if ai_suggestions:
             required_names = {a.get('localizedAspectName') for a in required_aspects}
             for k, v in ai_suggestions.items():
@@ -358,69 +403,100 @@ def set_seller_note(item_id, note, user_token, app_id, dev_id, cert_id, io: IOBr
 
         if ack in ['Success', 'Warning']:
             io.log("Successfully added/updated the seller note.")
-        else:
-            io.log("Failed to add seller note.")
-            for error in tree.findall(f'{namespace}Errors'):
-                short_message_el = error.find(f'{namespace}ShortMessage')
-                short_message = short_message_el.text if short_message_el is not None else ""
-                if short_message:
-                    io.log(f"Error: {short_message}")
+            return True
+        io.log("Failed to add seller note.")
+        for error in tree.findall(f'{namespace}Errors'):
+            short_message_el = error.find(f'{namespace}ShortMessage')
+            short_message = short_message_el.text if short_message_el is not None else ""
+            if short_message:
+                io.log(f"Error: {short_message}")
+        return False
     except Exception as e:
         io.log(f"An unexpected error occurred while setting the seller note: {e}")
+        return False
 
 
-def get_seller_note(item_id, user_token, app_id, dev_id, cert_id, io: IOBridge | None = None) -> str:
-    """Fetch the current private seller note for an item using GetUserNotes.
+def get_seller_note(item_id, user_token, app_id, dev_id, cert_id, io: IOBridge | None = None) -> str | None:
+    """Fetch the current private seller note for an item, or None if eBay won't say.
 
-    Returns an empty string if no note exists or if the call fails.
+    eBay has no supported call that returns a note for a single item, and
+    GetMyeBaySelling's ActiveList never includes PrivateNotes (verified against
+    the live API), so an item that has not sold yet always looks note-less there.
+    Notes *are* returned for items in SoldList, so that is checked instead.
+
+    Returns the note text when eBay actually returns one, otherwise None
+    ("unknown"). Callers must not treat None as "no note", because SetUserNotes
+    replaces the whole note and existing text would be lost.
     """
     io = io or IOBridge()
 
     endpoint = "https://api.ebay.com/ws/api.dll"
     headers = {
-        "X-EBAY-API-CALL-NAME": "GetUserNotes",
+        "X-EBAY-API-CALL-NAME": "GetMyeBaySelling",
         "X-EBAY-API-SITEID": "3",
         "X-EBAY-API-APP-NAME": app_id,
         "X-EBAY-API-DEV-NAME": dev_id,
         "X-EBAY-API-CERT-NAME": cert_id,
-        "X-EBAY-API-COMPATIBILITY-LEVEL": "967",
+        "X-EBAY-API-COMPATIBILITY-LEVEL": "1349",
         "Content-Type": "text/xml",
     }
+    namespace = '{urn:ebay:apis:eBLBaseComponents}'
+    target_id = str(item_id).strip()
 
-    xml_body = f"""<?xml version=\"1.0\" encoding=\"utf-8\"?>
-    <GetUserNotesRequest xmlns=\"urn:ebay:apis:eBLBaseComponents\">
+    page_number = 1
+    total_pages = 1
+    try:
+        while page_number <= total_pages and page_number <= 20:
+            xml_body = f"""<?xml version="1.0" encoding="utf-8"?>
+    <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
       <RequesterCredentials>
         <eBayAuthToken>{user_token}</eBayAuthToken>
       </RequesterCredentials>
-      <ItemID>{item_id}</ItemID>
-      <IncludePrivateNotes>true</IncludePrivateNotes>
-      <DetailLevel>ReturnAll</DetailLevel>
-    </GetUserNotesRequest>
+      <SoldList>
+        <Include>true</Include>
+        <IncludeNotes>true</IncludeNotes>
+        <DurationInDays>60</DurationInDays>
+        <Pagination>
+          <EntriesPerPage>200</EntriesPerPage>
+          <PageNumber>{page_number}</PageNumber>
+        </Pagination>
+      </SoldList>
+    </GetMyeBaySellingRequest>
     """
+            response = requests.post(endpoint, data=xml_body.encode("utf-8"), headers=headers, timeout=60)
+            tree = ET.fromstring(response.content)
+            ack_el = tree.find(f'{namespace}Ack')
+            ack = ack_el.text if ack_el is not None else "Unknown"
+            if ack not in ['Success', 'Warning']:
+                messages = [
+                    (e.findtext(f'{namespace}LongMessage') or e.findtext(f'{namespace}ShortMessage') or "").strip()
+                    for e in tree.findall(f'{namespace}Errors')
+                ]
+                io.log(f"Could not read seller note for Item ID {item_id}: {'; '.join(m for m in messages if m) or ack}")
+                return None
 
-    try:
-        response = requests.post(endpoint, data=xml_body.encode("utf-8"), headers=headers)
-        tree = ET.fromstring(response.content)
-        namespace = '{urn:ebay:apis:eBLBaseComponents}'
-        ack_el = tree.find(f'{namespace}Ack')
-        ack = ack_el.text if ack_el is not None else "Unknown"
-        if ack not in ['Success', 'Warning']:
-            return ""
+            sold_list = tree.find(f'{namespace}SoldList')
+            if sold_list is None:
+                break
+            for item in sold_list.iter(f'{namespace}Item'):
+                if (item.findtext(f'{namespace}ItemID') or "").strip() != target_id:
+                    continue
+                note = (item.findtext(f'{namespace}PrivateNotes') or "").strip()
+                if note:
+                    return note
 
-        # Try to find the UserNote entry matching this ItemID.
-        # eBay may return multiple notes, so we must not just grab the first NoteText.
-        for note in tree.findall(f'.//{namespace}UserNote'):
-            nid_el = note.find(f'{namespace}ItemID')
-            if nid_el is not None and (nid_el.text or '').strip() == str(item_id):
-                nt_el = note.find(f'{namespace}NoteText')
-                return (nt_el.text or "").strip() if nt_el is not None else ""
+            pages_text = sold_list.findtext(f'{namespace}PaginationResult/{namespace}TotalNumberOfPages')
+            try:
+                total_pages = int(pages_text) if pages_text else 1
+            except ValueError:
+                total_pages = 1
+            page_number += 1
 
-        # Fallback: some responses may include a single NoteText without wrapping UserNote.
-        note_el = tree.find(f'.//{namespace}NoteText')
-        return (note_el.text or "").strip() if note_el is not None else ""
+        io.log(f"eBay does not expose the current seller note for Item ID {item_id} (no recent sales).")
+        return None
     except Exception as e:
         io.log(f"Failed to fetch seller note for Item ID {item_id}: {e}")
-        return ""
+        return None
 
 
 def revise_inventory_quantity(item_id: str, new_quantity: int, user_token, app_id, dev_id, cert_id,
